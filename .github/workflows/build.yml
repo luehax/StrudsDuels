@@ -19,10 +19,10 @@ jobs:
 
           cat << 'EOF' > src/main/resources/plugin.yml
           name: StrudsDuels
-          version: 1.0.0
+          version: 1.1.0
           main: com.strudsen.duels.StrudsDuels
           api-version: '1.21'
-          description: Random 1v1 /duel matchmaking with 5 procedural stadiums, 60s loot/sell phase, async 25k x 25k RTP, and auto-vanishing arenas
+          description: Random 1v1 /duel matchmaking with 5 huge open-sky Colosseum stadiums, instant post-win /home /rtp /duel access, and zero-lag arena cleanup
           softdepend: [StrudsCombat, StrudEconomy, StrudSMPCore]
           commands:
             duel:
@@ -38,7 +38,7 @@ jobs:
               <modelVersion>4.0.0</modelVersion>
               <groupId>com.strudsen</groupId>
               <artifactId>StrudsDuels</artifactId>
-              <version>1.0.0</version>
+              <version>1.1.0</version>
               <packaging>jar</packaging>
               <properties>
                   <maven.compiler.source>21</maven.compiler.source>
@@ -80,7 +80,6 @@ jobs:
           import net.kyori.adventure.text.format.TextDecoration;
           import net.kyori.adventure.title.Title;
           import org.bukkit.Bukkit;
-          import org.bukkit.Chunk;
           import org.bukkit.Difficulty;
           import org.bukkit.GameRule;
           import org.bukkit.Location;
@@ -102,6 +101,7 @@ jobs:
           import org.bukkit.event.block.BlockPlaceEvent;
           import org.bukkit.event.entity.EntityDamageEvent;
           import org.bukkit.event.entity.PlayerDeathEvent;
+          import org.bukkit.event.player.PlayerChangedWorldEvent;
           import org.bukkit.event.player.PlayerCommandPreprocessEvent;
           import org.bukkit.event.player.PlayerMoveEvent;
           import org.bukkit.event.player.PlayerQuitEvent;
@@ -109,6 +109,7 @@ jobs:
           import org.bukkit.generator.ChunkGenerator;
           import org.bukkit.plugin.Plugin;
           import org.bukkit.plugin.java.JavaPlugin;
+          import org.bukkit.scheduler.BukkitRunnable;
           import org.jetbrains.annotations.NotNull;
           import org.jetbrains.annotations.Nullable;
 
@@ -120,8 +121,9 @@ jobs:
           public class StrudsDuels extends JavaPlugin implements CommandExecutor, TabCompleter, Listener {
 
               private static final String DUEL_WORLD_NAME = "struds_duels";
-              private static final int ARENA_RADIUS = 17;          // 35x35 footprint
-              private static final int ARENA_HEIGHT = 18;          // 18 blocks tall
+              private static final int PIT_RADIUS = 22;            // 45x45 open fighting pit
+              private static final int OUTER_RADIUS = 36;          // 73x73 massive Colosseum footprint
+              private static final int BARRIER_TOP_OFFSET = 32;    // Open sky! Invisible ring up to Y+32
               private static final int ARENA_BASE_Y = 100;
               private static final int ARENA_SLOT_SPACING = 500;
               private static final int COUNTDOWN_SECONDS = 5;
@@ -140,41 +142,66 @@ jobs:
               );
 
               private enum StadiumTheme {
-                  COLOSSEUM("Roman Colosseum", NamedTextColor.GOLD,
+                  COLOSSEUM(
+                          "Grand Roman Colosseum", NamedTextColor.GOLD,
                           Material.SMOOTH_SANDSTONE, Material.SANDSTONE, Material.CHISELED_SANDSTONE,
-                          Material.QUARTZ_PILLAR, Material.RED_TERRACOTTA, Material.GLOWSTONE),
-                  CRYSTAL_PIT("Obsidian Crystal Pit", NamedTextColor.DARK_PURPLE,
-                          Material.DEEPSLATE_TILES, Material.OBSIDIAN, Material.CRYING_OBSIDIAN,
-                          Material.POLISHED_BASALT, Material.PURPLE_STAINED_GLASS, Material.SOUL_LANTERN),
-                  FROZEN_GLACIER("Frozen Glacier Arena", NamedTextColor.AQUA,
-                          Material.PACKED_ICE, Material.SNOW_BLOCK, Material.BLUE_ICE,
-                          Material.SPRUCE_LOG, Material.LIGHT_BLUE_STAINED_GLASS, Material.SEA_LANTERN),
-                  NETHER_BASTION("Nether Bastion", NamedTextColor.RED,
-                          Material.POLISHED_BLACKSTONE_BRICKS, Material.BLACKSTONE, Material.GILDED_BLACKSTONE,
-                          Material.CRACKED_POLISHED_BLACKSTONE_BRICKS, Material.CRIMSON_PLANKS, Material.SHROOMLIGHT),
-                  END_SPIRE("End Void Spire", NamedTextColor.LIGHT_PURPLE,
-                          Material.END_STONE_BRICKS, Material.PURPUR_BLOCK, Material.AMETHYST_BLOCK,
-                          Material.PURPUR_PILLAR, Material.OBSIDIAN, Material.END_ROD);
+                          Material.QUARTZ_BLOCK, Material.QUARTZ_PILLAR, Material.RED_TERRACOTTA,
+                          Material.GOLD_BLOCK, Material.GLOWSTONE, Material.YELLOW_STAINED_GLASS, true
+                  ),
+                  CRYSTAL_PIT(
+                          "Obsidian Crystal Colosseum", NamedTextColor.DARK_PURPLE,
+                          Material.DEEPSLATE_TILES, Material.POLISHED_BLACKSTONE, Material.OBSIDIAN,
+                          Material.POLISHED_DEEPSLATE, Material.POLISHED_BASALT, Material.CRYING_OBSIDIAN,
+                          Material.AMETHYST_BLOCK, Material.SEA_LANTERN, Material.PURPLE_STAINED_GLASS, false
+                  ),
+                  FROZEN_GLACIER(
+                          "Frostfang Glacier Colosseum", NamedTextColor.AQUA,
+                          Material.SNOW_BLOCK, Material.CALCITE, Material.PACKED_ICE,
+                          Material.QUARTZ_BLOCK, Material.POLISHED_DIORITE, Material.BLUE_ICE,
+                          Material.PRISMARINE_BRICKS, Material.SEA_LANTERN, Material.LIGHT_BLUE_STAINED_GLASS, false
+                  ),
+                  NETHER_BASTION(
+                          "Infernal Nether Colosseum", NamedTextColor.RED,
+                          Material.POLISHED_BLACKSTONE_BRICKS, Material.NETHER_BRICKS, Material.GILDED_BLACKSTONE,
+                          Material.BLACKSTONE, Material.CRACKED_POLISHED_BLACKSTONE_BRICKS, Material.RED_NETHER_BRICKS,
+                          Material.GOLD_BLOCK, Material.SHROOMLIGHT, Material.ORANGE_STAINED_GLASS, true
+                  ),
+                  END_SPIRE(
+                          "End Void Colosseum", NamedTextColor.LIGHT_PURPLE,
+                          Material.END_STONE_BRICKS, Material.PURPUR_BLOCK, Material.OBSIDIAN,
+                          Material.END_STONE_BRICKS, Material.PURPUR_PILLAR, Material.AMETHYST_BLOCK,
+                          Material.PEARLESCENT_FROGLIGHT, Material.PEARLESCENT_FROGLIGHT, Material.MAGENTA_STAINED_GLASS, false
+                  );
 
                   final String displayName;
                   final NamedTextColor color;
                   final Material floorA;
                   final Material floorB;
-                  final Material accent;
-                  final Material pillar;
-                  final Material wallTrim;
-                  final Material light;
+                  final Material ringAccent;
+                  final Material seatMat;
+                  final Material pillarMat;
+                  final Material trimMat;
+                  final Material centerMat;
+                  final Material lightMat;
+                  final Material glassMat;
+                  final boolean fireBraziers;
 
-                  StadiumTheme(String displayName, NamedTextColor color, Material floorA, Material floorB,
-                               Material accent, Material pillar, Material wallTrim, Material light) {
+                  StadiumTheme(String displayName, NamedTextColor color,
+                               Material floorA, Material floorB, Material ringAccent,
+                               Material seatMat, Material pillarMat, Material trimMat,
+                               Material centerMat, Material lightMat, Material glassMat, boolean fireBraziers) {
                       this.displayName = displayName;
                       this.color = color;
                       this.floorA = floorA;
                       this.floorB = floorB;
-                      this.accent = accent;
-                      this.pillar = pillar;
-                      this.wallTrim = wallTrim;
-                      this.light = light;
+                      this.ringAccent = ringAccent;
+                      this.seatMat = seatMat;
+                      this.pillarMat = pillarMat;
+                      this.trimMat = trimMat;
+                      this.centerMat = centerMat;
+                      this.lightMat = lightMat;
+                      this.glassMat = glassMat;
+                      this.fireBraziers = fireBraziers;
                   }
               }
 
@@ -187,6 +214,7 @@ jobs:
                   final StadiumTheme theme;
                   final UUID p1;
                   final UUID p2;
+                  final List<long[]> placedBlocks = new ArrayList<>(24_000);
                   DuelState state = DuelState.COUNTDOWN;
                   int timerSeconds = COUNTDOWN_SECONDS;
                   UUID winner = null;
@@ -207,26 +235,29 @@ jobs:
                       return null;
                   }
 
-                  boolean isInsideArena(Location loc) {
+                  boolean isInsidePit(Location loc) {
                       if (loc == null || loc.getWorld() == null) return false;
-                      return Math.abs(loc.getBlockX() - centerX) <= ARENA_RADIUS
-                              && Math.abs(loc.getBlockZ() - centerZ) <= ARENA_RADIUS
-                              && loc.getBlockY() >= ARENA_BASE_Y - 1
-                              && loc.getBlockY() <= ARENA_BASE_Y + ARENA_HEIGHT + 1;
+                      double dx = loc.getX() - (centerX + 0.5);
+                      double dz = loc.getZ() - (centerZ + 0.5);
+                      return (dx * dx + dz * dz) <= (PIT_RADIUS + 1.5) * (PIT_RADIUS + 1.5);
                   }
 
                   boolean isEditableInterior(Location loc) {
-                      int dx = Math.abs(loc.getBlockX() - centerX);
-                      int dz = Math.abs(loc.getBlockZ() - centerZ);
+                      int dx = loc.getBlockX() - centerX;
+                      int dz = loc.getBlockZ() - centerZ;
                       int y = loc.getBlockY();
-                      return dx <= ARENA_RADIUS - 1 && dz <= ARENA_RADIUS - 1
-                              && y >= ARENA_BASE_Y + 1 && y <= ARENA_BASE_Y + ARENA_HEIGHT - 1;
+                      return (dx * dx + dz * dz) <= (PIT_RADIUS * PIT_RADIUS)
+                              && y >= ARENA_BASE_Y + 1
+                              && y <= ARENA_BASE_Y + BARRIER_TOP_OFFSET - 1;
                   }
               }
 
               private World duelWorld;
               private final LinkedHashSet<UUID> queue = new LinkedHashSet<>();
-              private final Map<UUID, DuelMatch> activeDuelsByPlayer = new HashMap<>();
+              // Tracks players currently in an active duel (COUNTDOWN or FIGHTING only — NOT LOOTING!)
+              private final Map<UUID, DuelMatch> fightingDuelsByPlayer = new HashMap<>();
+              // Tracks winners currently lingering in their 60s post-win loot arena
+              private final Map<UUID, DuelMatch> lootingDuelsByWinner = new HashMap<>();
               private final Set<DuelMatch> activeMatches = new HashSet<>();
               private final Set<Integer> usedSlots = new HashSet<>();
               private final Set<UUID> allowedPluginTeleports = new HashSet<>();
@@ -243,12 +274,11 @@ jobs:
 
                   // 1-second tick for countdowns and 60s loot phase timers
                   Bukkit.getScheduler().runTaskTimer(this, this::tickMatches, 20L, 20L);
-                  getLogger().info("StrudsDuels v1.0.0 enabled! 5 procedural stadiums, 60s loot phase & 25k x 25k async RTP active.");
+                  getLogger().info("StrudsDuels v1.1.0 enabled! 5 huge open-sky Colosseum stadiums & instant post-win freedom active.");
               }
 
               @Override
               public void onDisable() {
-                  // Safely return any players still in the duel world to Overworld spawn & wipe arenas
                   World overworld = getOverworld();
                   for (DuelMatch match : new ArrayList<>(activeMatches)) {
                       for (UUID uid : List.of(match.p1, match.p2)) {
@@ -257,10 +287,11 @@ jobs:
                               p.teleport(overworld.getSpawnLocation());
                           }
                       }
-                      clearStadium(match);
+                      clearStadiumImmediate(match);
                   }
                   activeMatches.clear();
-                  activeDuelsByPlayer.clear();
+                  fightingDuelsByPlayer.clear();
+                  lootingDuelsByWinner.clear();
                   usedSlots.clear();
                   queue.clear();
               }
@@ -339,14 +370,13 @@ jobs:
                               p.sendMessage(Component.text("✦ You left the /duel queue.", NamedTextColor.YELLOW));
                               return true;
                           }
-                          DuelMatch m = activeDuelsByPlayer.get(uid);
-                          if (m != null && m.state == DuelState.LOOTING && uid.equals(m.winner)) {
-                              p.sendMessage(Component.text("✦ Finishing early — teleporting you to a random location...", NamedTextColor.GREEN));
-                              finishLootPhaseAndRtp(m);
+                          if (fightingDuelsByPlayer.containsKey(uid)) {
+                              p.sendMessage(Component.text("You cannot leave a duel while fighting! Defeat your opponent first.", NamedTextColor.RED));
                               return true;
                           }
-                          if (m != null) {
-                              p.sendMessage(Component.text("You cannot leave a duel while fighting! Defeat your opponent first.", NamedTextColor.RED));
+                          DuelMatch looting = lootingDuelsByWinner.get(uid);
+                          if (looting != null) {
+                              finishLootPhaseAndRtp(looting);
                               return true;
                           }
                           p.sendMessage(Component.text("You are not in the /duel queue.", NamedTextColor.GRAY));
@@ -354,13 +384,9 @@ jobs:
                       }
                   }
 
-                  DuelMatch existing = activeDuelsByPlayer.get(uid);
-                  if (existing != null) {
-                      if (existing.state == DuelState.LOOTING && uid.equals(existing.winner)) {
-                          p.sendMessage(Component.text("You have " + existing.timerSeconds + "s left to loot & /sell! Type /duel leave to RTP out now.", NamedTextColor.GOLD));
-                      } else {
-                          p.sendMessage(Component.text("You are already in an active duel!", NamedTextColor.RED));
-                      }
+                  // Only block /duel if currently COUNTDOWN or FIGHTING — winners in LOOTING can queue again right away!
+                  if (fightingDuelsByPlayer.containsKey(uid)) {
+                      p.sendMessage(Component.text("You are already in an active duel!", NamedTextColor.RED));
                       return true;
                   }
 
@@ -381,7 +407,7 @@ jobs:
                   p.sendMessage(Component.text("✦ ", DARK_PINK, TextDecoration.BOLD)
                           .append(Component.text("Joined the ", NamedTextColor.LIGHT_PURPLE))
                           .append(Component.text("/duel", NamedTextColor.GOLD, TextDecoration.BOLD))
-                          .append(Component.text(" queue! Waiting for an opponent... (Type /duel again to leave)", NamedTextColor.LIGHT_PURPLE)));
+                          .append(Component.text(" queue! Waiting for an opponent...", NamedTextColor.LIGHT_PURPLE)));
 
                   tryMatchmake();
                   return true;
@@ -403,10 +429,9 @@ jobs:
               // ==================== MATCHMAKING & LIFECYCLE ====================
 
               private void tryMatchmake() {
-                  // Prune offline or combat-tagged queued players
                   queue.removeIf(uid -> {
                       Player p = Bukkit.getPlayer(uid);
-                      return p == null || !p.isOnline() || p.isDead() || activeDuelsByPlayer.containsKey(uid) || isInCombat(p);
+                      return p == null || !p.isOnline() || p.isDead() || fightingDuelsByPlayer.containsKey(uid) || isInCombat(p);
                   });
 
                   while (queue.size() >= 2) {
@@ -419,6 +444,12 @@ jobs:
                       Player p1 = Bukkit.getPlayer(id1);
                       Player p2 = Bukkit.getPlayer(id2);
                       if (p1 == null || p2 == null) continue;
+
+                      // If either player was still in a previous post-win loot arena, clean up their old arena cleanly
+                      DuelMatch old1 = lootingDuelsByWinner.remove(id1);
+                      if (old1 != null) cleanupMatchAsync(old1);
+                      DuelMatch old2 = lootingDuelsByWinner.remove(id2);
+                      if (old2 != null) cleanupMatchAsync(old2);
 
                       startDuel(p1, p2);
                   }
@@ -445,20 +476,20 @@ jobs:
                   DuelMatch match = new DuelMatch(slot, theme, p1.getUniqueId(), p2.getUniqueId());
 
                   activeMatches.add(match);
-                  activeDuelsByPlayer.put(p1.getUniqueId(), match);
-                  activeDuelsByPlayer.put(p2.getUniqueId(), match);
+                  fightingDuelsByPlayer.put(p1.getUniqueId(), match);
+                  fightingDuelsByPlayer.put(p2.getUniqueId(), match);
 
-                  buildStadium(match);
+                  buildColosseumStadium(match);
 
-                  Location spawn1 = new Location(duelWorld, match.centerX - 11.5, ARENA_BASE_Y + 1.0, match.centerZ + 0.5, -90f, 0f);
-                  Location spawn2 = new Location(duelWorld, match.centerX + 12.5, ARENA_BASE_Y + 1.0, match.centerZ + 0.5, 90f, 0f);
+                  Location spawn1 = new Location(duelWorld, match.centerX - 15.5, ARENA_BASE_Y + 1.0, match.centerZ + 0.5, -90f, 0f);
+                  Location spawn2 = new Location(duelWorld, match.centerX + 16.5, ARENA_BASE_Y + 1.0, match.centerZ + 0.5, 90f, 0f);
 
                   safePluginTeleport(p1, spawn1);
                   safePluginTeleport(p2, spawn2);
 
                   Component startBanner = Component.text("⚔ ", DARK_PINK, TextDecoration.BOLD)
                           .append(Component.text("DUEL MATCH FOUND! ", NamedTextColor.GOLD, TextDecoration.BOLD))
-                          .append(Component.text("Stadium: ", NamedTextColor.GRAY))
+                          .append(Component.text("Arena: ", NamedTextColor.GRAY))
                           .append(Component.text(theme.displayName, theme.color, TextDecoration.BOLD));
 
                   for (Player pl : List.of(p1, p2)) {
@@ -505,7 +536,7 @@ jobs:
                               match.state = DuelState.FIGHTING;
                               Title fightTitle = Title.title(
                                       Component.text("⚔ FIGHT! ⚔", NamedTextColor.RED, TextDecoration.BOLD),
-                                      Component.text("Winner gets 60s to loot & /sell!", NamedTextColor.GRAY),
+                                      Component.text(match.theme.displayName, match.theme.color),
                                       Title.Times.times(Duration.ZERO, Duration.ofMillis(1500), Duration.ofMillis(400))
                               );
                               for (Player pl : List.of(p1, p2)) {
@@ -515,20 +546,18 @@ jobs:
                           }
                       } else if (match.state == DuelState.LOOTING) {
                           Player winner = Bukkit.getPlayer(match.winner);
-                          if (winner == null || !winner.isOnline()) {
-                              cleanupMatch(match);
+                          // If winner logged out or already left the duel world via /home, /rtp, /duel, etc., silently clean up
+                          if (winner == null || !winner.isOnline() || !winner.getWorld().equals(duelWorld) || !match.isInsidePit(winner.getLocation())) {
+                              cleanupMatchAsync(match);
                               continue;
                           }
                           if (match.timerSeconds <= 0) {
                               finishLootPhaseAndRtp(match);
                           } else {
                               winner.sendActionBar(Component.text("✦ Victory! ", NamedTextColor.GREEN, TextDecoration.BOLD)
-                                      .append(Component.text("Loot & /sell • Auto-RTP in ", NamedTextColor.GRAY).decoration(TextDecoration.BOLD, false))
+                                      .append(Component.text("Loot time: ", NamedTextColor.GRAY).decoration(TextDecoration.BOLD, false))
                                       .append(Component.text(match.timerSeconds + "s", NamedTextColor.GOLD, TextDecoration.BOLD))
-                                      .append(Component.text(" (/duel leave)", PURPLE).decoration(TextDecoration.BOLD, false)));
-                              if (match.timerSeconds <= 5) {
-                                  winner.playSound(winner.getLocation(), Sound.BLOCK_NOTE_BLOCK_PLING, 0.7f, 1.5f);
-                              }
+                                      .append(Component.text(" • /home, /rtp & /duel unlocked", PURPLE).decoration(TextDecoration.BOLD, false)));
                               match.timerSeconds--;
                           }
                       }
@@ -541,25 +570,21 @@ jobs:
                   match.winner = winnerId;
                   match.timerSeconds = LOOT_PHASE_SECONDS;
 
-                  UUID loserId = match.getOpponent(winnerId);
-                  if (loserId != null) {
-                      activeDuelsByPlayer.remove(loserId);
-                  }
+                  // Unlock BOTH players immediately from fighting locks so winner can /home, /rtp, or /duel anytime!
+                  fightingDuelsByPlayer.remove(match.p1);
+                  fightingDuelsByPlayer.remove(match.p2);
 
                   Player winner = Bukkit.getPlayer(winnerId);
                   if (winner != null && winner.isOnline()) {
+                      lootingDuelsByWinner.put(winnerId, match);
                       winner.playSound(winner.getLocation(), Sound.UI_TOAST_CHALLENGE_COMPLETE, 0.9f, 1.2f);
                       winner.showTitle(Title.title(
                               Component.text("✦ VICTORY! ✦", NamedTextColor.GOLD, TextDecoration.BOLD),
-                              Component.text("60 seconds to claim loot & /sell!", NamedTextColor.GREEN),
+                              Component.text("60s to loot • /home, /rtp & /duel unlocked", NamedTextColor.GREEN),
                               Title.Times.times(Duration.ofMillis(200), Duration.ofSeconds(2), Duration.ofMillis(500))
                       ));
-                      winner.sendMessage(Component.text("✦ You won the duel! ", NamedTextColor.GREEN, TextDecoration.BOLD)
-                              .append(Component.text("You have ", NamedTextColor.GRAY).decoration(TextDecoration.BOLD, false))
-                              .append(Component.text("60 seconds", NamedTextColor.GOLD, TextDecoration.BOLD))
-                              .append(Component.text(" to grab the loot and /sell before you are randomly RTP'd. (Type /duel leave to RTP early)", NamedTextColor.GRAY).decoration(TextDecoration.BOLD, false)));
                   } else {
-                      cleanupMatch(match);
+                      cleanupMatchAsync(match);
                   }
               }
 
@@ -567,26 +592,33 @@ jobs:
                   if (match.rtpInProgress || match.state == DuelState.FINISHED) return;
                   match.rtpInProgress = true;
                   match.state = DuelState.FINISHED;
+                  if (match.winner != null) {
+                      lootingDuelsByWinner.remove(match.winner);
+                  }
 
                   Player winner = Bukkit.getPlayer(match.winner);
-                  if (winner == null || !winner.isOnline()) {
-                      cleanupMatch(match);
+                  if (winner == null || !winner.isOnline() || !winner.getWorld().equals(duelWorld)) {
+                      cleanupMatchAsync(match);
                       return;
                   }
 
-                  rtpPlayerToOverworldAsync(winner, 12, () -> cleanupMatch(match));
+                  rtpPlayerToOverworldAsync(winner, 12, () -> cleanupMatchAsync(match));
               }
 
-              private void cleanupMatch(DuelMatch match) {
+              private void cleanupMatchAsync(DuelMatch match) {
                   match.state = DuelState.FINISHED;
-                  activeDuelsByPlayer.remove(match.p1);
-                  activeDuelsByPlayer.remove(match.p2);
-                  activeMatches.remove(match);
-                  clearStadium(match);
-                  usedSlots.remove(match.slotIndex);
+                  fightingDuelsByPlayer.remove(match.p1);
+                  fightingDuelsByPlayer.remove(match.p2);
+                  if (match.winner != null) {
+                      lootingDuelsByWinner.remove(match.winner, match);
+                  }
+                  if (!activeMatches.remove(match)) {
+                      return;
+                  }
+                  clearStadiumSliced(match);
               }
 
-              // ==================== ASYNC 25K x 25K RANDOM RTP ====================
+              // ==================== SILENT ASYNC 25K x 25K RTP ====================
 
               private void rtpPlayerToOverworldAsync(Player player, int attemptsLeft, Runnable onDone) {
                   World overworld = getOverworld();
@@ -595,9 +627,8 @@ jobs:
                       return;
                   }
                   if (attemptsLeft <= 0) {
-                      if (player.isOnline()) {
+                      if (player.isOnline() && player.getWorld().equals(duelWorld)) {
                           safePluginTeleport(player, overworld.getSpawnLocation());
-                          player.sendMessage(Component.text("✦ Duel arena vanished! Teleported safely to spawn.", NamedTextColor.GREEN));
                       }
                       if (onDone != null) onDone.run();
                       return;
@@ -609,7 +640,7 @@ jobs:
 
                   overworld.getChunkAtAsync(rx >> 4, rz >> 4, true).thenAccept(chunk -> {
                       Bukkit.getScheduler().runTask(this, () -> {
-                          if (!player.isOnline()) {
+                          if (!player.isOnline() || !player.getWorld().equals(duelWorld)) {
                               if (onDone != null) onDone.run();
                               return;
                           }
@@ -623,108 +654,227 @@ jobs:
                           }
                           Location dest = new Location(overworld, rx + 0.5, y + 1.0, rz + 0.5);
                           safePluginTeleport(player, dest);
-                          player.playSound(dest, Sound.ENTITY_ENDERMAN_TELEPORT, 0.9f, 1.1f);
-                          player.sendMessage(Component.text("✦ ", DARK_PINK, TextDecoration.BOLD)
-                                  .append(Component.text("The stadium vanished! You were randomly RTP'd to ", NamedTextColor.GREEN))
-                                  .append(Component.text(rx + ", " + (y + 1) + ", " + rz, NamedTextColor.GOLD, TextDecoration.BOLD))
-                                  .append(Component.text(".", NamedTextColor.GREEN)));
+                          player.playSound(dest, Sound.ENTITY_ENDERMAN_TELEPORT, 0.8f, 1.1f);
                           if (onDone != null) onDone.run();
                       });
                   });
               }
 
-              // ==================== 5 PROCEDURAL STADIUM BUILDERS & CLEANUP ====================
+              // ==================== 5 HUGE OPEN-SKY COLOSSEUM STADIUMS ====================
 
-              private void buildStadium(DuelMatch match) {
-                  World w = duelWorld;
+              private void setArenaBlock(DuelMatch match, int x, int y, int z, Material mat) {
+                  duelWorld.getBlockAt(x, y, z).setType(mat, false);
+                  match.placedBlocks.add(new long[]{x, y, z});
+              }
+
+              private void buildColosseumStadium(DuelMatch match) {
                   int cx = match.centerX;
                   int cz = match.centerZ;
-                  int r = ARENA_RADIUS;
-                  int h = ARENA_HEIGHT;
+                  int baseY = ARENA_BASE_Y;
                   StadiumTheme t = match.theme;
 
-                  // 1. Floor (Y = ARENA_BASE_Y) + bedrock safety base (Y = ARENA_BASE_Y - 1)
-                  for (int dx = -r; dx <= r; dx++) {
-                      for (int dz = -r; dz <= r; dz++) {
-                          w.getBlockAt(cx + dx, ARENA_BASE_Y - 1, cz + dz).setType(Material.BEDROCK, false);
-                          boolean border = Math.abs(dx) == r || Math.abs(dz) == r;
-                          boolean checker = ((dx + dz) & 1) == 0;
-                          boolean centerRing = (dx * dx + dz * dz) <= 16;
-                          Material floorMat;
-                          if (border) floorMat = t.pillar;
-                          else if (centerRing) floorMat = t.accent;
-                          else floorMat = checker ? t.floorA : t.floorB;
-                          w.getBlockAt(cx + dx, ARENA_BASE_Y, cz + dz).setType(floorMat, false);
-                      }
-                  }
+                  for (int dx = -OUTER_RADIUS; dx <= OUTER_RADIUS; dx++) {
+                      for (int dz = -OUTER_RADIUS; dz <= OUTER_RADIUS; dz++) {
+                          double dist = Math.hypot(dx, dz);
+                          if (dist > OUTER_RADIUS + 0.5) continue;
 
-                  // 2. Perimeter stadium walls (5 blocks high decorative + barrier enclosure up to ceiling)
-                  for (int dx = -r; dx <= r; dx++) {
-                      for (int dz = -r; dz <= r; dz++) {
-                          boolean isEdge = Math.abs(dx) == r || Math.abs(dz) == r;
-                          if (!isEdge) {
-                              // Clear interior air & set barrier ceiling
-                              for (int dy = 1; dy < h; dy++) {
-                                  w.getBlockAt(cx + dx, ARENA_BASE_Y + dy, cz + dz).setType(Material.AIR, false);
+                          int x = cx + dx;
+                          int z = cz + dz;
+
+                          // 1. Open 45x45 Circular Fighting Pit (r <= 22)
+                          if (dist <= PIT_RADIUS + 0.3) {
+                              setArenaBlock(match, x, baseY - 1, z, Material.BEDROCK);
+
+                              boolean isCenter = dist <= 3.2;
+                              boolean isInnerRing = Math.abs(dist - 10.5) <= 0.6;
+                              boolean isOuterRing = Math.abs(dist - 20.5) <= 0.6;
+                              boolean isAxisStripe = (Math.abs(dx) <= 1 || Math.abs(dz) <= 1) && dist > 3.2 && dist < 20.0;
+                              boolean isRecessedLight = (dx == 0 && dz == 0)
+                                      || (Math.abs(dx) == 10 && dz == 0) || (dx == 0 && Math.abs(dz) == 10)
+                                      || (Math.abs(dx) == 15 && Math.abs(dz) == 15);
+
+                              if (isRecessedLight) {
+                                  setArenaBlock(match, x, baseY - 1, z, t.lightMat);
+                                  setArenaBlock(match, x, baseY, z, t.glassMat);
+                              } else if (isCenter) {
+                                  setArenaBlock(match, x, baseY, z, dist <= 1.6 ? t.centerMat : t.ringAccent);
+                              } else if (isInnerRing || isOuterRing) {
+                                  setArenaBlock(match, x, baseY, z, t.ringAccent);
+                              } else if (isAxisStripe) {
+                                  setArenaBlock(match, x, baseY, z, (Math.abs(dx) == 0 || Math.abs(dz) == 0) ? t.trimMat : t.floorA);
+                              } else {
+                                  boolean tile = (((dx + 64) / 2 + (dz + 64) / 2) & 1) == 0;
+                                  setArenaBlock(match, x, baseY, z, tile ? t.floorA : t.floorB);
                               }
-                              w.getBlockAt(cx + dx, ARENA_BASE_Y + h, cz + dz).setType(Material.BARRIER, false);
                               continue;
                           }
 
-                          boolean isCorner = Math.abs(dx) == r && Math.abs(dz) == r;
-                          boolean isPillar = isCorner || (Math.abs(dx) % 6 == 0 && Math.abs(dz) == r) || (Math.abs(dz) % 6 == 0 && Math.abs(dx) == r);
-                          for (int dy = 1; dy <= h; dy++) {
-                              Material wallMat;
-                              if (dy <= 5) {
-                                  if (isPillar) wallMat = t.pillar;
-                                  else if (dy == 3) wallMat = t.wallTrim;
-                                  else if (dy == 5) wallMat = t.accent;
-                                  else wallMat = t.floorB;
-                              } else if (dy == 6 && isPillar) {
-                                  wallMat = t.light;
-                              } else {
-                                  wallMat = Material.BARRIER;
+                          // 2. Arena Pit Parapet Wall + Invisible Sky-Open Containment Ring (r == 23)
+                          if (dist <= PIT_RADIUS + 1.35) {
+                              setArenaBlock(match, x, baseY - 1, z, Material.BEDROCK);
+                              setArenaBlock(match, x, baseY, z, t.pillarMat);
+
+                              double angle = Math.atan2(dz, dx);
+                              int sector = (int) Math.round((angle + Math.PI) / (Math.PI / 8.0));
+                              boolean isPillarSpot = (sector % 2 == 0) && (Math.abs(((angle + Math.PI) / (Math.PI / 8.0)) - sector) < 0.16);
+
+                              setArenaBlock(match, x, baseY + 1, z, isPillarSpot ? t.pillarMat : t.seatMat);
+                              setArenaBlock(match, x, baseY + 2, z, isPillarSpot ? t.pillarMat : t.trimMat);
+                              setArenaBlock(match, x, baseY + 3, z, isPillarSpot ? t.lightMat : t.ringAccent);
+
+                              // Invisible vertical barrier ring (open sky — NO ceiling!) so players stay in the 45x45 pit
+                              for (int dy = 4; dy <= BARRIER_TOP_OFFSET; dy++) {
+                                  setArenaBlock(match, x, baseY + dy, z, Material.BARRIER);
                               }
-                              w.getBlockAt(cx + dx, ARENA_BASE_Y + dy, cz + dz).setType(wallMat, false);
+                              continue;
+                          }
+
+                          // 3. Sweeping Tiered Colosseum Grandstands (r = 24..33, 5 rising tiers)
+                          if (dist <= OUTER_RADIUS - 2.6) {
+                              int tier = (int) ((dist - (PIT_RADIUS + 1.35)) / 2.0); // 0..4
+                              int tierY = baseY + 3 + (tier * 2);
+                              boolean isStepFront = ((int) Math.floor(dist - (PIT_RADIUS + 1.35))) % 2 == 0;
+
+                              // Solid underside + clean stepped seating
+                              setArenaBlock(match, x, tierY - 1, z, t.floorB);
+                              setArenaBlock(match, x, tierY, z, isStepFront ? t.seatMat : t.floorA);
+                              if (tier == 2 && isStepFront) {
+                                  setArenaBlock(match, x, tierY, z, t.trimMat);
+                              }
+                              continue;
+                          }
+
+                          // 4. Grand Colosseum Outer Arched Colonnade (r = 34..36, rising up to Y+23)
+                          double angle = Math.atan2(dz, dx);
+                          double archPos = ((angle + Math.PI) / (2.0 * Math.PI)) * 24.0; // 24 grand Roman arches around the stadium!
+                          double frac = archPos - Math.floor(archPos);
+                          boolean isArchPillar = frac < 0.28 || frac > 0.72;
+                          boolean isOuterRim = dist >= OUTER_RADIUS - 0.8;
+
+                          int wallBase = baseY + 11;
+                          int wallTop = baseY + 23;
+                          for (int y = wallBase; y <= wallTop; y++) {
+                              int relY = y - wallBase;
+                              if (relY == 0 || relY == 1 || relY == 6 || relY == 11 || relY == 12) {
+                                  // Solid horizontal cornices & top crown ring
+                                  Material bandMat = (relY == 6 || relY == 12) ? t.trimMat : (relY == 11 ? t.ringAccent : t.seatMat);
+                                  setArenaBlock(match, x, y, z, bandMat);
+                              } else if (isArchPillar) {
+                                  setArenaBlock(match, x, y, z, isOuterRim ? t.pillarMat : t.seatMat);
+                              } else if (relY == 5 || relY == 10) {
+                                  // Arch lintel curve near top of each archway
+                                  if (frac < 0.36 || frac > 0.64) {
+                                      setArenaBlock(match, x, y, z, t.seatMat);
+                                  }
+                              }
                           }
                       }
                   }
 
-                  // 3. Theme-specific interior PvP cover pillars (symmetrical, plenty of open Crystal/Sword PvP space)
-                  int[][] coverCoords = { {-7, -7}, {7, -7}, {-7, 7}, {7, 7} };
+                  // 5. 8 Towering Rim Braziers / Obelisks crowning the Colosseum at the 8 compass points
+                  for (int i = 0; i < 8; i++) {
+                      double a = i * (Math.PI / 4.0);
+                      int bx = cx + (int) Math.round(Math.cos(a) * (OUTER_RADIUS - 1.0));
+                      int bz = cz + (int) Math.round(Math.sin(a) * (OUTER_RADIUS - 1.0));
+                      int topY = baseY + 23;
+                      for (int ddx = -1; ddx <= 1; ddx++) {
+                          for (int ddz = -1; ddz <= 1; ddz++) {
+                              setArenaBlock(match, bx + ddx, topY + 1, bz + ddz, t.pillarMat);
+                              if (Math.abs(ddx) + Math.abs(ddz) <= 1) {
+                                  setArenaBlock(match, bx + ddx, topY + 2, bz + ddz, t.ringAccent);
+                              }
+                          }
+                      }
+                      setArenaBlock(match, bx, topY + 3, bz, t.fireBraziers ? Material.NETHERRACK : t.lightMat);
+                      setArenaBlock(match, bx, topY + 4, bz, t.fireBraziers ? Material.FIRE : t.lightMat);
+                      setArenaBlock(match, bx, topY + 5, bz, t.fireBraziers ? Material.AIR : t.centerMat);
+                  }
+
+                  // 6. 4 Sleek Symmetrical PvP Cover Pillars inside the 45x45 pit (at ±11, ±11)
+                  int[][] coverCoords = { {-11, -11}, {11, -11}, {-11, 11}, {11, 11} };
                   for (int[] c : coverCoords) {
                       int px = cx + c[0];
                       int pz = cz + c[1];
-                      for (int dy = 1; dy <= 4; dy++) {
-                          w.getBlockAt(px, ARENA_BASE_Y + dy, pz).setType(dy == 4 ? t.light : t.pillar, false);
-                      }
+                      setArenaBlock(match, px, baseY + 1, pz, t.pillarMat);
+                      setArenaBlock(match, px, baseY + 2, pz, t.pillarMat);
+                      setArenaBlock(match, px, baseY + 3, pz, t.ringAccent);
+                      setArenaBlock(match, px, baseY + 4, pz, t.lightMat);
                   }
               }
 
-              private void clearStadium(DuelMatch match) {
+              private void clearStadiumImmediate(DuelMatch match) {
                   if (duelWorld == null) return;
-                  World w = duelWorld;
-                  int cx = match.centerX;
-                  int cz = match.centerZ;
-                  int r = ARENA_RADIUS + 1;
-
-                  // Remove all dropped items, end crystals, arrows, etc. inside the stadium
-                  Location centerLoc = new Location(w, cx, ARENA_BASE_Y + 5, cz);
-                  for (Entity ent : w.getNearbyEntities(centerLoc, r + 4, ARENA_HEIGHT + 6, r + 4)) {
-                      if (!(ent instanceof Player)) {
-                          ent.remove();
+                  removeArenaEntities(match);
+                  for (long[] pos : match.placedBlocks) {
+                      duelWorld.getBlockAt((int) pos[0], (int) pos[1], (int) pos[2]).setType(Material.AIR, false);
+                  }
+                  // Also clear any player-placed blocks inside the pit
+                  int cx = match.centerX, cz = match.centerZ;
+                  for (int dx = -PIT_RADIUS; dx <= PIT_RADIUS; dx++) {
+                      for (int dz = -PIT_RADIUS; dz <= PIT_RADIUS; dz++) {
+                          if (dx * dx + dz * dz > PIT_RADIUS * PIT_RADIUS) continue;
+                          for (int y = ARENA_BASE_Y + 1; y <= ARENA_BASE_Y + BARRIER_TOP_OFFSET - 1; y++) {
+                              Block b = duelWorld.getBlockAt(cx + dx, y, cz + dz);
+                              if (!b.getType().isAir()) b.setType(Material.AIR, false);
+                          }
                       }
                   }
+                  match.placedBlocks.clear();
+                  usedSlots.remove(match.slotIndex);
+              }
 
-                  // Wipe every block in the stadium bounding box back to AIR
-                  for (int dx = -r; dx <= r; dx++) {
-                      for (int dz = -r; dz <= r; dz++) {
-                          for (int dy = -1; dy <= ARENA_HEIGHT + 1; dy++) {
-                              Block b = w.getBlockAt(cx + dx, ARENA_BASE_Y + dy, cz + dz);
+              private void clearStadiumSliced(DuelMatch match) {
+                  if (duelWorld == null || !isEnabled()) {
+                      clearStadiumImmediate(match);
+                      return;
+                  }
+                  removeArenaEntities(match);
+
+                  // Collect any player-placed PvP blocks inside the pit first
+                  List<long[]> toClear = new ArrayList<>(match.placedBlocks);
+                  int cx = match.centerX, cz = match.centerZ;
+                  for (int dx = -PIT_RADIUS; dx <= PIT_RADIUS; dx++) {
+                      for (int dz = -PIT_RADIUS; dz <= PIT_RADIUS; dz++) {
+                          if (dx * dx + dz * dz > PIT_RADIUS * PIT_RADIUS) continue;
+                          for (int y = ARENA_BASE_Y + 1; y <= ARENA_BASE_Y + 14; y++) {
+                              Block b = duelWorld.getBlockAt(cx + dx, y, cz + dz);
+                              if (!b.getType().isAir()) {
+                                  toClear.add(new long[]{cx + dx, y, cz + dz});
+                              }
+                          }
+                      }
+                  }
+                  match.placedBlocks.clear();
+
+                  // Clear 4,500 blocks per tick so huge Colosseum cleanup causes 0 ms TPS drop
+                  new BukkitRunnable() {
+                      int idx = 0;
+                      final int batchSize = 4500;
+
+                      @Override
+                      public void run() {
+                          int end = Math.min(idx + batchSize, toClear.size());
+                          for (; idx < end; idx++) {
+                              long[] pos = toClear.get(idx);
+                              Block b = duelWorld.getBlockAt((int) pos[0], (int) pos[1], (int) pos[2]);
                               if (!b.getType().isAir()) {
                                   b.setType(Material.AIR, false);
                               }
                           }
+                          if (idx >= toClear.size()) {
+                              usedSlots.remove(match.slotIndex);
+                              cancel();
+                          }
+                      }
+                  }.runTaskTimer(this, 1L, 1L);
+              }
+
+              private void removeArenaEntities(DuelMatch match) {
+                  if (duelWorld == null) return;
+                  Location centerLoc = new Location(duelWorld, match.centerX, ARENA_BASE_Y + 8, match.centerZ);
+                  for (Entity ent : duelWorld.getNearbyEntities(centerLoc, OUTER_RADIUS + 4, BARRIER_TOP_OFFSET + 6, OUTER_RADIUS + 4)) {
+                      if (!(ent instanceof Player)) {
+                          ent.remove();
                       }
                   }
               }
@@ -733,7 +883,7 @@ jobs:
 
               @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
               public void onMoveDuringCountdown(PlayerMoveEvent event) {
-                  DuelMatch match = activeDuelsByPlayer.get(event.getPlayer().getUniqueId());
+                  DuelMatch match = fightingDuelsByPlayer.get(event.getPlayer().getUniqueId());
                   if (match == null || match.state != DuelState.COUNTDOWN) return;
                   if (event.getFrom().getX() != event.getTo().getX() || event.getFrom().getZ() != event.getTo().getZ()) {
                       Location stay = event.getFrom().clone();
@@ -746,7 +896,7 @@ jobs:
               @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
               public void onDamageDuringCountdown(EntityDamageEvent event) {
                   if (!(event.getEntity() instanceof Player p)) return;
-                  DuelMatch match = activeDuelsByPlayer.get(p.getUniqueId());
+                  DuelMatch match = fightingDuelsByPlayer.get(p.getUniqueId());
                   if (match != null && match.state == DuelState.COUNTDOWN) {
                       event.setCancelled(true);
                   }
@@ -755,7 +905,8 @@ jobs:
               @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
               public void onDuelCommand(PlayerCommandPreprocessEvent event) {
                   Player p = event.getPlayer();
-                  DuelMatch match = activeDuelsByPlayer.get(p.getUniqueId());
+                  // Only lock teleport commands during COUNTDOWN or FIGHTING — winners in LOOTING are 100% free!
+                  DuelMatch match = fightingDuelsByPlayer.get(p.getUniqueId());
                   if (match == null) return;
 
                   String raw = event.getMessage().trim();
@@ -767,11 +918,7 @@ jobs:
                   if (BLOCKED_TELEPORT_COMMANDS.contains(cmd)) {
                       event.setCancelled(true);
                       p.playSound(p.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 1.0f);
-                      if (match.state == DuelState.LOOTING) {
-                          p.sendMessage(Component.text("Teleports are locked during the loot phase! Use /sell or /duel leave to RTP out now.", NamedTextColor.RED));
-                      } else {
-                          p.sendMessage(Component.text("You cannot use /" + cmd + " during a /duel!", NamedTextColor.RED));
-                      }
+                      p.sendMessage(Component.text("You cannot use /" + cmd + " during a /duel!", NamedTextColor.RED));
                   }
               }
 
@@ -779,21 +926,44 @@ jobs:
               public void onDuelTeleport(PlayerTeleportEvent event) {
                   Player p = event.getPlayer();
                   if (allowedPluginTeleports.contains(p.getUniqueId())) return;
-                  DuelMatch match = activeDuelsByPlayer.get(p.getUniqueId());
-                  if (match == null) return;
 
-                  PlayerTeleportEvent.TeleportCause cause = event.getCause();
-                  if (cause == PlayerTeleportEvent.TeleportCause.PLUGIN || cause == PlayerTeleportEvent.TeleportCause.COMMAND) {
-                      event.setCancelled(true);
-                      p.playSound(p.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 1.0f);
-                      p.sendMessage(Component.text("Teleports are blocked during a /duel!", NamedTextColor.RED));
+                  // Block plugin/command teleports ONLY while COUNTDOWN or FIGHTING
+                  DuelMatch fighting = fightingDuelsByPlayer.get(p.getUniqueId());
+                  if (fighting != null) {
+                      PlayerTeleportEvent.TeleportCause cause = event.getCause();
+                      if (cause == PlayerTeleportEvent.TeleportCause.PLUGIN || cause == PlayerTeleportEvent.TeleportCause.COMMAND) {
+                          event.setCancelled(true);
+                          p.playSound(p.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 1.0f);
+                          p.sendMessage(Component.text("Teleports are blocked during a /duel!", NamedTextColor.RED));
+                      }
+                      return;
+                  }
+
+                  // If a winner teleports out of their loot arena (/home, /rtp, /tpa, etc.), silently clean up the arena!
+                  DuelMatch looting = lootingDuelsByWinner.get(p.getUniqueId());
+                  if (looting != null && event.getTo() != null) {
+                      if (!duelWorld.equals(event.getTo().getWorld()) || !looting.isInsidePit(event.getTo())) {
+                          lootingDuelsByWinner.remove(p.getUniqueId(), looting);
+                          Bukkit.getScheduler().runTask(this, () -> cleanupMatchAsync(looting));
+                      }
+                  }
+              }
+
+              @EventHandler(priority = EventPriority.MONITOR)
+              public void onWorldChange(PlayerChangedWorldEvent event) {
+                  Player p = event.getPlayer();
+                  DuelMatch looting = lootingDuelsByWinner.get(p.getUniqueId());
+                  if (looting != null && !p.getWorld().equals(duelWorld)) {
+                      lootingDuelsByWinner.remove(p.getUniqueId(), looting);
+                      cleanupMatchAsync(looting);
                   }
               }
 
               @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
               public void onArenaBreak(BlockBreakEvent event) {
                   Player p = event.getPlayer();
-                  DuelMatch match = activeDuelsByPlayer.get(p.getUniqueId());
+                  DuelMatch match = fightingDuelsByPlayer.get(p.getUniqueId());
+                  if (match == null) match = lootingDuelsByWinner.get(p.getUniqueId());
                   if (match == null) return;
                   if (match.state == DuelState.COUNTDOWN || !match.isEditableInterior(event.getBlock().getLocation())) {
                       event.setCancelled(true);
@@ -803,7 +973,8 @@ jobs:
               @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
               public void onArenaPlace(BlockPlaceEvent event) {
                   Player p = event.getPlayer();
-                  DuelMatch match = activeDuelsByPlayer.get(p.getUniqueId());
+                  DuelMatch match = fightingDuelsByPlayer.get(p.getUniqueId());
+                  if (match == null) match = lootingDuelsByWinner.get(p.getUniqueId());
                   if (match == null) return;
                   if (match.state == DuelState.COUNTDOWN || !match.isEditableInterior(event.getBlock().getLocation())) {
                       event.setCancelled(true);
@@ -813,16 +984,17 @@ jobs:
               @EventHandler(priority = EventPriority.HIGHEST)
               public void onDuelDeath(PlayerDeathEvent event) {
                   Player dead = event.getEntity();
-                  DuelMatch match = activeDuelsByPlayer.get(dead.getUniqueId());
-                  if (match == null) return;
-
-                  if (match.state == DuelState.COUNTDOWN || match.state == DuelState.FIGHTING) {
+                  DuelMatch match = fightingDuelsByPlayer.get(dead.getUniqueId());
+                  if (match != null) {
                       UUID winnerId = match.getOpponent(dead.getUniqueId());
                       if (winnerId != null) {
                           declareWinner(match, winnerId);
                       }
-                  } else if (match.state == DuelState.LOOTING && dead.getUniqueId().equals(match.winner)) {
-                      cleanupMatch(match);
+                      return;
+                  }
+                  DuelMatch looting = lootingDuelsByWinner.remove(dead.getUniqueId());
+                  if (looting != null) {
+                      cleanupMatchAsync(looting);
                   }
               }
 
@@ -832,18 +1004,18 @@ jobs:
                   UUID uid = p.getUniqueId();
                   queue.remove(uid);
 
-                  DuelMatch match = activeDuelsByPlayer.get(uid);
-                  if (match == null) return;
-
-                  if (match.state == DuelState.COUNTDOWN || match.state == DuelState.FIGHTING) {
-                      // Kill combat-logger so their loot drops for the winner
+                  DuelMatch match = fightingDuelsByPlayer.get(uid);
+                  if (match != null) {
                       p.setHealth(0.0);
                       UUID winnerId = match.getOpponent(uid);
                       if (winnerId != null) {
                           declareWinner(match, winnerId);
                       }
-                  } else if (match.state == DuelState.LOOTING && uid.equals(match.winner)) {
-                      cleanupMatch(match);
+                      return;
+                  }
+                  DuelMatch looting = lootingDuelsByWinner.remove(uid);
+                  if (looting != null) {
+                      cleanupMatchAsync(looting);
                   }
               }
 
@@ -870,6 +1042,6 @@ jobs:
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
         with:
-          name: StrudsDuels-1.0.0
-          path: target/StrudsDuels-1.0.0.jar
+          name: StrudsDuels-1.1.0
+          path: target/StrudsDuels-1.1.0.jar
           if-no-files-found: error
