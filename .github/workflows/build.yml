@@ -19,10 +19,10 @@ jobs:
 
           cat << 'EOF' > src/main/resources/plugin.yml
           name: StrudsDuels
-          version: 1.1.0
+          version: 1.2.0
           main: com.strudsen.duels.StrudsDuels
           api-version: '1.21'
-          description: Random 1v1 /duel matchmaking with 5 huge open-sky Colosseum stadiums, instant post-win /home /rtp /duel access, and zero-lag arena cleanup
+          description: Random 1v1 /duel matchmaking with 5 huge distinct open-sky stadiums, 18-block deep Crystal/Anchor PvP ground, and zero-lag time-sliced build & cleanup
           softdepend: [StrudsCombat, StrudEconomy, StrudSMPCore]
           commands:
             duel:
@@ -38,7 +38,7 @@ jobs:
               <modelVersion>4.0.0</modelVersion>
               <groupId>com.strudsen</groupId>
               <artifactId>StrudsDuels</artifactId>
-              <version>1.1.0</version>
+              <version>1.2.0</version>
               <packaging>jar</packaging>
               <properties>
                   <maven.compiler.source>21</maven.compiler.source>
@@ -98,8 +98,10 @@ jobs:
           import org.bukkit.event.EventPriority;
           import org.bukkit.event.Listener;
           import org.bukkit.event.block.BlockBreakEvent;
+          import org.bukkit.event.block.BlockExplodeEvent;
           import org.bukkit.event.block.BlockPlaceEvent;
           import org.bukkit.event.entity.EntityDamageEvent;
+          import org.bukkit.event.entity.EntityExplodeEvent;
           import org.bukkit.event.entity.PlayerDeathEvent;
           import org.bukkit.event.player.PlayerChangedWorldEvent;
           import org.bukkit.event.player.PlayerCommandPreprocessEvent;
@@ -121,17 +123,19 @@ jobs:
           public class StrudsDuels extends JavaPlugin implements CommandExecutor, TabCompleter, Listener {
 
               private static final String DUEL_WORLD_NAME = "struds_duels";
-              private static final int PIT_RADIUS = 22;            // 45x45 open fighting pit
-              private static final int OUTER_RADIUS = 36;          // 73x73 massive Colosseum footprint
-              private static final int BARRIER_TOP_OFFSET = 32;    // Open sky! Invisible ring up to Y+32
+              private static final int PIT_RADIUS = 26;            // 53x53 massive fighting pit
+              private static final int OUTER_RADIUS = 42;          // 85x85 huge stadium footprint
+              private static final int UNDERGROUND_DEPTH = 18;     // 18 blocks of deep blastable ground for Crystal/Anchor PvP
+              private static final int BARRIER_TOP_OFFSET = 35;    // Open sky! Invisible containment ring up to Y+35
               private static final int ARENA_BASE_Y = 100;
-              private static final int ARENA_SLOT_SPACING = 500;
+              private static final int ARENA_SLOT_SPACING = 600;
               private static final int COUNTDOWN_SECONDS = 5;
               private static final int LOOT_PHASE_SECONDS = 60;
               private static final int RTP_HALF_BORDER = 12_400;   // Safely inside 25k x 25k (-12,500 to +12,500)
+              private static final int BUILD_BATCH_PER_TICK = 3200;
+              private static final int CLEAR_BATCH_PER_TICK = 2200;
 
               private static final TextColor DARK_PINK = TextColor.color(0xD63384);
-              private static final TextColor PURPLE = TextColor.color(0xA855F7);
 
               private static final Set<String> BLOCKED_TELEPORT_COMMANDS = Set.of(
                       "home", "homes", "sethome", "delhome",
@@ -142,70 +146,26 @@ jobs:
               );
 
               private enum StadiumTheme {
-                  COLOSSEUM(
-                          "Grand Roman Colosseum", NamedTextColor.GOLD,
-                          Material.SMOOTH_SANDSTONE, Material.SANDSTONE, Material.CHISELED_SANDSTONE,
-                          Material.QUARTZ_BLOCK, Material.QUARTZ_PILLAR, Material.RED_TERRACOTTA,
-                          Material.GOLD_BLOCK, Material.GLOWSTONE, Material.YELLOW_STAINED_GLASS, true
-                  ),
-                  CRYSTAL_PIT(
-                          "Obsidian Crystal Colosseum", NamedTextColor.DARK_PURPLE,
-                          Material.DEEPSLATE_TILES, Material.POLISHED_BLACKSTONE, Material.OBSIDIAN,
-                          Material.POLISHED_DEEPSLATE, Material.POLISHED_BASALT, Material.CRYING_OBSIDIAN,
-                          Material.AMETHYST_BLOCK, Material.SEA_LANTERN, Material.PURPLE_STAINED_GLASS, false
-                  ),
-                  FROZEN_GLACIER(
-                          "Frostfang Glacier Colosseum", NamedTextColor.AQUA,
-                          Material.SNOW_BLOCK, Material.CALCITE, Material.PACKED_ICE,
-                          Material.QUARTZ_BLOCK, Material.POLISHED_DIORITE, Material.BLUE_ICE,
-                          Material.PRISMARINE_BRICKS, Material.SEA_LANTERN, Material.LIGHT_BLUE_STAINED_GLASS, false
-                  ),
-                  NETHER_BASTION(
-                          "Infernal Nether Colosseum", NamedTextColor.RED,
-                          Material.POLISHED_BLACKSTONE_BRICKS, Material.NETHER_BRICKS, Material.GILDED_BLACKSTONE,
-                          Material.BLACKSTONE, Material.CRACKED_POLISHED_BLACKSTONE_BRICKS, Material.RED_NETHER_BRICKS,
-                          Material.GOLD_BLOCK, Material.SHROOMLIGHT, Material.ORANGE_STAINED_GLASS, true
-                  ),
-                  END_SPIRE(
-                          "End Void Colosseum", NamedTextColor.LIGHT_PURPLE,
-                          Material.END_STONE_BRICKS, Material.PURPUR_BLOCK, Material.OBSIDIAN,
-                          Material.END_STONE_BRICKS, Material.PURPUR_PILLAR, Material.AMETHYST_BLOCK,
-                          Material.PEARLESCENT_FROGLIGHT, Material.PEARLESCENT_FROGLIGHT, Material.MAGENTA_STAINED_GLASS, false
-                  );
+                  GRAND_COLOSSEUM("Grand Imperial Colosseum", NamedTextColor.GOLD, false),
+                  OBSIDIAN_CITADEL("Shattered Obsidian Citadel", NamedTextColor.DARK_PURPLE, true),
+                  FROSTFANG_CRATER("Frostfang Glacial Crater", NamedTextColor.AQUA, false),
+                  INFERNAL_FORGE("Infernal Nether Fortress", NamedTextColor.RED, false),
+                  AETHER_SANCTUM("End Void Sky-Temple", NamedTextColor.LIGHT_PURPLE, false);
 
                   final String displayName;
                   final NamedTextColor color;
-                  final Material floorA;
-                  final Material floorB;
-                  final Material ringAccent;
-                  final Material seatMat;
-                  final Material pillarMat;
-                  final Material trimMat;
-                  final Material centerMat;
-                  final Material lightMat;
-                  final Material glassMat;
-                  final boolean fireBraziers;
+                  final boolean squarePit;
 
-                  StadiumTheme(String displayName, NamedTextColor color,
-                               Material floorA, Material floorB, Material ringAccent,
-                               Material seatMat, Material pillarMat, Material trimMat,
-                               Material centerMat, Material lightMat, Material glassMat, boolean fireBraziers) {
+                  StadiumTheme(String displayName, NamedTextColor color, boolean squarePit) {
                       this.displayName = displayName;
                       this.color = color;
-                      this.floorA = floorA;
-                      this.floorB = floorB;
-                      this.ringAccent = ringAccent;
-                      this.seatMat = seatMat;
-                      this.pillarMat = pillarMat;
-                      this.trimMat = trimMat;
-                      this.centerMat = centerMat;
-                      this.lightMat = lightMat;
-                      this.glassMat = glassMat;
-                      this.fireBraziers = fireBraziers;
+                      this.squarePit = squarePit;
                   }
               }
 
-              private enum DuelState { COUNTDOWN, FIGHTING, LOOTING, FINISHED }
+              private enum DuelState { PREPARING, COUNTDOWN, FIGHTING, LOOTING, FINISHED }
+
+              private record BlockPlacement(int x, int y, int z, Material mat) {}
 
               private static final class DuelMatch {
                   final int slotIndex;
@@ -214,8 +174,9 @@ jobs:
                   final StadiumTheme theme;
                   final UUID p1;
                   final UUID p2;
-                  final List<long[]> placedBlocks = new ArrayList<>(24_000);
-                  DuelState state = DuelState.COUNTDOWN;
+                  final List<int[]> arenaBlocks = new ArrayList<>(65_000);
+                  final List<int[]> playerPlacedBlocks = new ArrayList<>(512);
+                  DuelState state = DuelState.PREPARING;
                   int timerSeconds = COUNTDOWN_SECONDS;
                   UUID winner = null;
                   boolean rtpInProgress = false;
@@ -235,26 +196,33 @@ jobs:
                       return null;
                   }
 
+                  boolean isInsidePitHorizontal(int bx, int bz, int radius) {
+                      int dx = bx - centerX;
+                      int dz = bz - centerZ;
+                      if (theme.squarePit) {
+                          return Math.abs(dx) <= radius && Math.abs(dz) <= radius;
+                      }
+                      return (dx * dx + dz * dz) <= (radius * radius);
+                  }
+
                   boolean isInsidePit(Location loc) {
                       if (loc == null || loc.getWorld() == null) return false;
-                      double dx = loc.getX() - (centerX + 0.5);
-                      double dz = loc.getZ() - (centerZ + 0.5);
-                      return (dx * dx + dz * dz) <= (PIT_RADIUS + 1.5) * (PIT_RADIUS + 1.5);
+                      return isInsidePitHorizontal(loc.getBlockX(), loc.getBlockZ(), PIT_RADIUS + 2);
                   }
 
                   boolean isEditableInterior(Location loc) {
-                      int dx = loc.getBlockX() - centerX;
-                      int dz = loc.getBlockZ() - centerZ;
+                      if (loc == null) return false;
                       int y = loc.getBlockY();
-                      return (dx * dx + dz * dz) <= (PIT_RADIUS * PIT_RADIUS)
-                              && y >= ARENA_BASE_Y + 1
-                              && y <= ARENA_BASE_Y + BARRIER_TOP_OFFSET - 1;
+                      if (y < ARENA_BASE_Y - UNDERGROUND_DEPTH || y > ARENA_BASE_Y + BARRIER_TOP_OFFSET - 1) {
+                          return false;
+                      }
+                      return isInsidePitHorizontal(loc.getBlockX(), loc.getBlockZ(), PIT_RADIUS);
                   }
               }
 
               private World duelWorld;
               private final LinkedHashSet<UUID> queue = new LinkedHashSet<>();
-              // Tracks players currently in an active duel (COUNTDOWN or FIGHTING only — NOT LOOTING!)
+              // Tracks players currently in PREPARING, COUNTDOWN, or FIGHTING — NOT LOOTING
               private final Map<UUID, DuelMatch> fightingDuelsByPlayer = new HashMap<>();
               // Tracks winners currently lingering in their 60s post-win loot arena
               private final Map<UUID, DuelMatch> lootingDuelsByWinner = new HashMap<>();
@@ -272,9 +240,8 @@ jobs:
                   }
                   getServer().getPluginManager().registerEvents(this, this);
 
-                  // 1-second tick for countdowns and 60s loot phase timers
                   Bukkit.getScheduler().runTaskTimer(this, this::tickMatches, 20L, 20L);
-                  getLogger().info("StrudsDuels v1.1.0 enabled! 5 huge open-sky Colosseum stadiums & instant post-win freedom active.");
+                  getLogger().info("StrudsDuels v1.2.0 enabled! 5 huge unique stadiums, deep Crystal/Anchor PvP ground & zero-lag sliced build/cleanup active.");
               }
 
               @Override
@@ -303,6 +270,7 @@ jobs:
                       return existing;
                   }
                   WorldCreator wc = new WorldCreator(DUEL_WORLD_NAME);
+                  wc.environment(World.Environment.NORMAL); // Overworld environment so Respawn Anchors explode normally!
                   wc.generator(new VoidChunkGenerator());
                   wc.generateStructures(false);
                   World w = wc.createWorld();
@@ -384,7 +352,6 @@ jobs:
                       }
                   }
 
-                  // Only block /duel if currently COUNTDOWN or FIGHTING — winners in LOOTING can queue again right away!
                   if (fightingDuelsByPlayer.containsKey(uid)) {
                       p.sendMessage(Component.text("You are already in an active duel!", NamedTextColor.RED));
                       return true;
@@ -426,7 +393,7 @@ jobs:
                   return Collections.emptyList();
               }
 
-              // ==================== MATCHMAKING & LIFECYCLE ====================
+              // ==================== MATCHMAKING & ZERO-LAG SLICED ARENA LAUNCH ====================
 
               private void tryMatchmake() {
                   queue.removeIf(uid -> {
@@ -445,11 +412,10 @@ jobs:
                       Player p2 = Bukkit.getPlayer(id2);
                       if (p1 == null || p2 == null) continue;
 
-                      // If either player was still in a previous post-win loot arena, clean up their old arena cleanly
                       DuelMatch old1 = lootingDuelsByWinner.remove(id1);
-                      if (old1 != null) cleanupMatchAsync(old1);
+                      if (old1 != null) scheduleDelayedCleanup(old1, 40L);
                       DuelMatch old2 = lootingDuelsByWinner.remove(id2);
-                      if (old2 != null) cleanupMatchAsync(old2);
+                      if (old2 != null) scheduleDelayedCleanup(old2, 40L);
 
                       startDuel(p1, p2);
                   }
@@ -479,10 +445,67 @@ jobs:
                   fightingDuelsByPlayer.put(p1.getUniqueId(), match);
                   fightingDuelsByPlayer.put(p2.getUniqueId(), match);
 
-                  buildColosseumStadium(match);
+                  Component prepMsg = Component.text("⚔ ", DARK_PINK, TextDecoration.BOLD)
+                          .append(Component.text("Match found! Building ", NamedTextColor.GRAY))
+                          .append(Component.text(theme.displayName, theme.color, TextDecoration.BOLD))
+                          .append(Component.text("...", NamedTextColor.GRAY));
+                  p1.sendActionBar(prepMsg);
+                  p2.sendActionBar(prepMsg);
 
-                  Location spawn1 = new Location(duelWorld, match.centerX - 15.5, ARENA_BASE_Y + 1.0, match.centerZ + 0.5, -90f, 0f);
-                  Location spawn2 = new Location(duelWorld, match.centerX + 16.5, ARENA_BASE_Y + 1.0, match.centerZ + 0.5, 90f, 0f);
+                  // Generate block blueprint off the main thread, then place in smooth 3,200-block/tick slices (0 TPS drop!)
+                  Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
+                      List<BlockPlacement> plan = generateStadiumBlueprint(match);
+                      Bukkit.getScheduler().runTask(this, () -> placeBlueprintSliced(match, plan));
+                  });
+              }
+
+              private void placeBlueprintSliced(DuelMatch match, List<BlockPlacement> plan) {
+                  if (match.state != DuelState.PREPARING || !isEnabled()) return;
+
+                  new BukkitRunnable() {
+                      int idx = 0;
+
+                      @Override
+                      public void run() {
+                          if (match.state != DuelState.PREPARING || !isEnabled()) {
+                              cancel();
+                              return;
+                          }
+                          int end = Math.min(idx + BUILD_BATCH_PER_TICK, plan.size());
+                          for (; idx < end; idx++) {
+                              BlockPlacement bp = plan.get(idx);
+                              duelWorld.getBlockAt(bp.x, bp.y, bp.z).setType(bp.mat, false);
+                              match.arenaBlocks.add(new int[]{bp.x, bp.y, bp.z});
+                          }
+                          if (idx >= plan.size()) {
+                              cancel();
+                              launchMatchAfterBuild(match);
+                          }
+                      }
+                  }.runTaskTimer(this, 1L, 1L);
+              }
+
+              private void launchMatchAfterBuild(DuelMatch match) {
+                  Player p1 = Bukkit.getPlayer(match.p1);
+                  Player p2 = Bukkit.getPlayer(match.p2);
+                  if (p1 == null || !p1.isOnline() || p2 == null || !p2.isOnline()) {
+                      fightingDuelsByPlayer.remove(match.p1);
+                      fightingDuelsByPlayer.remove(match.p2);
+                      if (p1 != null && p1.isOnline()) {
+                          p1.sendMessage(Component.text("Opponent disconnected before the duel began.", NamedTextColor.YELLOW));
+                      }
+                      if (p2 != null && p2.isOnline()) {
+                          p2.sendMessage(Component.text("Opponent disconnected before the duel began.", NamedTextColor.YELLOW));
+                      }
+                      scheduleDelayedCleanup(match, 20L);
+                      return;
+                  }
+
+                  match.state = DuelState.COUNTDOWN;
+                  match.timerSeconds = COUNTDOWN_SECONDS;
+
+                  Location spawn1 = new Location(duelWorld, match.centerX - 18.5, ARENA_BASE_Y + 1.0, match.centerZ + 0.5, -90f, 0f);
+                  Location spawn2 = new Location(duelWorld, match.centerX + 19.5, ARENA_BASE_Y + 1.0, match.centerZ + 0.5, 90f, 0f);
 
                   safePluginTeleport(p1, spawn1);
                   safePluginTeleport(p2, spawn2);
@@ -490,7 +513,7 @@ jobs:
                   Component startBanner = Component.text("⚔ ", DARK_PINK, TextDecoration.BOLD)
                           .append(Component.text("DUEL MATCH FOUND! ", NamedTextColor.GOLD, TextDecoration.BOLD))
                           .append(Component.text("Arena: ", NamedTextColor.GRAY))
-                          .append(Component.text(theme.displayName, theme.color, TextDecoration.BOLD));
+                          .append(Component.text(match.theme.displayName, match.theme.color, TextDecoration.BOLD));
 
                   for (Player pl : List.of(p1, p2)) {
                       Player opp = pl.equals(p1) ? p2 : p1;
@@ -546,9 +569,8 @@ jobs:
                           }
                       } else if (match.state == DuelState.LOOTING) {
                           Player winner = Bukkit.getPlayer(match.winner);
-                          // If winner logged out or already left the duel world via /home, /rtp, /duel, etc., silently clean up
                           if (winner == null || !winner.isOnline() || !winner.getWorld().equals(duelWorld) || !match.isInsidePit(winner.getLocation())) {
-                              cleanupMatchAsync(match);
+                              scheduleDelayedCleanup(match, 40L);
                               continue;
                           }
                           if (match.timerSeconds <= 0) {
@@ -556,8 +578,7 @@ jobs:
                           } else {
                               winner.sendActionBar(Component.text("✦ Victory! ", NamedTextColor.GREEN, TextDecoration.BOLD)
                                       .append(Component.text("Loot time: ", NamedTextColor.GRAY).decoration(TextDecoration.BOLD, false))
-                                      .append(Component.text(match.timerSeconds + "s", NamedTextColor.GOLD, TextDecoration.BOLD))
-                                      .append(Component.text(" • /home, /rtp & /duel unlocked", PURPLE).decoration(TextDecoration.BOLD, false)));
+                                      .append(Component.text(match.timerSeconds + "s", NamedTextColor.GOLD, TextDecoration.BOLD)));
                               match.timerSeconds--;
                           }
                       }
@@ -570,7 +591,6 @@ jobs:
                   match.winner = winnerId;
                   match.timerSeconds = LOOT_PHASE_SECONDS;
 
-                  // Unlock BOTH players immediately from fighting locks so winner can /home, /rtp, or /duel anytime!
                   fightingDuelsByPlayer.remove(match.p1);
                   fightingDuelsByPlayer.remove(match.p2);
 
@@ -580,11 +600,11 @@ jobs:
                       winner.playSound(winner.getLocation(), Sound.UI_TOAST_CHALLENGE_COMPLETE, 0.9f, 1.2f);
                       winner.showTitle(Title.title(
                               Component.text("✦ VICTORY! ✦", NamedTextColor.GOLD, TextDecoration.BOLD),
-                              Component.text("60s to loot • /home, /rtp & /duel unlocked", NamedTextColor.GREEN),
+                              Component.text("60s to loot", NamedTextColor.GREEN),
                               Title.Times.times(Duration.ofMillis(200), Duration.ofSeconds(2), Duration.ofMillis(500))
                       ));
                   } else {
-                      cleanupMatchAsync(match);
+                      scheduleDelayedCleanup(match, 40L);
                   }
               }
 
@@ -598,14 +618,15 @@ jobs:
 
                   Player winner = Bukkit.getPlayer(match.winner);
                   if (winner == null || !winner.isOnline() || !winner.getWorld().equals(duelWorld)) {
-                      cleanupMatchAsync(match);
+                      scheduleDelayedCleanup(match, 40L);
                       return;
                   }
 
-                  rtpPlayerToOverworldAsync(winner, 12, () -> cleanupMatchAsync(match));
+                  rtpPlayerToOverworldAsync(winner, 12, () -> scheduleDelayedCleanup(match, 40L));
               }
 
-              private void cleanupMatchAsync(DuelMatch match) {
+              // Delays cleanup by 2 seconds (40 ticks) so /home or /rtp finishes completely with ZERO lag!
+              private void scheduleDelayedCleanup(DuelMatch match, long delayTicks) {
                   match.state = DuelState.FINISHED;
                   fightingDuelsByPlayer.remove(match.p1);
                   fightingDuelsByPlayer.remove(match.p2);
@@ -615,7 +636,11 @@ jobs:
                   if (!activeMatches.remove(match)) {
                       return;
                   }
-                  clearStadiumSliced(match);
+                  if (!isEnabled()) {
+                      clearStadiumImmediate(match);
+                      return;
+                  }
+                  Bukkit.getScheduler().runTaskLater(this, () -> clearStadiumSliced(match), delayTicks);
               }
 
               // ==================== SILENT ASYNC 25K x 25K RTP ====================
@@ -660,166 +685,501 @@ jobs:
                   });
               }
 
-              // ==================== 5 HUGE OPEN-SKY COLOSSEUM STADIUMS ====================
+              // ==================== 5 COMPLETELY DIFFERENT HUGE STADIUM BLUEPRINTS ====================
 
-              private void setArenaBlock(DuelMatch match, int x, int y, int z, Material mat) {
-                  duelWorld.getBlockAt(x, y, z).setType(mat, false);
-                  match.placedBlocks.add(new long[]{x, y, z});
+              private List<BlockPlacement> generateStadiumBlueprint(DuelMatch match) {
+                  List<BlockPlacement> out = new ArrayList<>(65_000);
+                  switch (match.theme) {
+                      case GRAND_COLOSSEUM -> buildGrandImperialColosseum(match, out);
+                      case OBSIDIAN_CITADEL -> buildObsidianCitadel(match, out);
+                      case FROSTFANG_CRATER -> buildFrostfangGlacierCrater(match, out);
+                      case INFERNAL_FORGE -> buildInfernalNetherFortress(match, out);
+                      case AETHER_SANCTUM -> buildEndVoidSkyTemple(match, out);
+                  }
+                  return out;
               }
 
-              private void buildColosseumStadium(DuelMatch match) {
-                  int cx = match.centerX;
-                  int cz = match.centerZ;
+              // Shared deep 18-block underground Crystal/Anchor PvP fill + unbreakable bedrock shell so players never fall to void
+              private void addDeepUndergroundPit(List<BlockPlacement> out, int cx, int cz, boolean squarePit,
+                                                 Material topA, Material topB, Material subA, Material subB, Material deepMat) {
                   int baseY = ARENA_BASE_Y;
-                  StadiumTheme t = match.theme;
+                  int minY = baseY - UNDERGROUND_DEPTH;
+                  int wallR = PIT_RADIUS + 1;
 
-                  for (int dx = -OUTER_RADIUS; dx <= OUTER_RADIUS; dx++) {
-                      for (int dz = -OUTER_RADIUS; dz <= OUTER_RADIUS; dz++) {
-                          double dist = Math.hypot(dx, dz);
-                          if (dist > OUTER_RADIUS + 0.5) continue;
+                  for (int dx = -wallR; dx <= wallR; dx++) {
+                      for (int dz = -wallR; dz <= wallR; dz++) {
+                          boolean inPit = squarePit
+                                  ? (Math.abs(dx) <= PIT_RADIUS && Math.abs(dz) <= PIT_RADIUS)
+                                  : (dx * dx + dz * dz <= PIT_RADIUS * PIT_RADIUS);
+                          boolean inShell = squarePit
+                                  ? (Math.abs(dx) <= wallR && Math.abs(dz) <= wallR)
+                                  : (dx * dx + dz * dz <= (wallR * wallR + 14));
+                          if (!inShell) continue;
 
                           int x = cx + dx;
                           int z = cz + dz;
 
-                          // 1. Open 45x45 Circular Fighting Pit (r <= 22)
-                          if (dist <= PIT_RADIUS + 0.3) {
-                              setArenaBlock(match, x, baseY - 1, z, Material.BEDROCK);
+                          // Bedrock safety floor at Y = baseY - 19
+                          out.add(new BlockPlacement(x, minY - 1, z, Material.BEDROCK));
 
-                              boolean isCenter = dist <= 3.2;
-                              boolean isInnerRing = Math.abs(dist - 10.5) <= 0.6;
-                              boolean isOuterRing = Math.abs(dist - 20.5) <= 0.6;
-                              boolean isAxisStripe = (Math.abs(dx) <= 1 || Math.abs(dz) <= 1) && dist > 3.2 && dist < 20.0;
-                              boolean isRecessedLight = (dx == 0 && dz == 0)
-                                      || (Math.abs(dx) == 10 && dz == 0) || (dx == 0 && Math.abs(dz) == 10)
-                                      || (Math.abs(dx) == 15 && Math.abs(dz) == 15);
+                          if (!inPit) {
+                              // Bedrock underground retaining cylinder/box so anchors can't blow out into the void
+                              for (int y = minY; y <= baseY; y++) {
+                                  out.add(new BlockPlacement(x, y, z, Material.BEDROCK));
+                              }
+                              continue;
+                          }
 
-                              if (isRecessedLight) {
-                                  setArenaBlock(match, x, baseY - 1, z, t.lightMat);
-                                  setArenaBlock(match, x, baseY, z, t.glassMat);
-                              } else if (isCenter) {
-                                  setArenaBlock(match, x, baseY, z, dist <= 1.6 ? t.centerMat : t.ringAccent);
-                              } else if (isInnerRing || isOuterRing) {
-                                  setArenaBlock(match, x, baseY, z, t.ringAccent);
-                              } else if (isAxisStripe) {
-                                  setArenaBlock(match, x, baseY, z, (Math.abs(dx) == 0 || Math.abs(dz) == 0) ? t.trimMat : t.floorA);
+                          // 18 blocks of destructible underground strata (top 4 subA/subB, bottom 14 deepMat)
+                          int hash = Math.abs(dx * 31 + dz * 17);
+                          for (int y = minY; y < baseY; y++) {
+                              Material m;
+                              if (y >= baseY - 4) {
+                                  m = ((hash + y) % 3 == 0) ? subB : subA;
                               } else {
-                                  boolean tile = (((dx + 64) / 2 + (dz + 64) / 2) & 1) == 0;
-                                  setArenaBlock(match, x, baseY, z, tile ? t.floorA : t.floorB);
+                                  m = ((hash + y) % 5 == 0) ? subB : deepMat;
                               }
-                              continue;
+                              out.add(new BlockPlacement(x, y, z, m));
                           }
 
-                          // 2. Arena Pit Parapet Wall + Invisible Sky-Open Containment Ring (r == 23)
-                          if (dist <= PIT_RADIUS + 1.35) {
-                              setArenaBlock(match, x, baseY - 1, z, Material.BEDROCK);
-                              setArenaBlock(match, x, baseY, z, t.pillarMat);
+                          boolean patch = ((hash % 5) == 0);
+                          out.add(new BlockPlacement(x, baseY, z, patch ? topB : topA));
+                      }
+                  }
+              }
 
-                              double angle = Math.atan2(dz, dx);
-                              int sector = (int) Math.round((angle + Math.PI) / (Math.PI / 8.0));
-                              boolean isPillarSpot = (sector % 2 == 0) && (Math.abs(((angle + Math.PI) / (Math.PI / 8.0)) - sector) < 0.16);
+              // 1. GRAND IMPERIAL COLOSSEUM — Medieval/Roman circular amphitheater inspired by the screenshot!
+              private void buildGrandImperialColosseum(DuelMatch match, List<BlockPlacement> out) {
+                  int cx = match.centerX, cz = match.centerZ, baseY = ARENA_BASE_Y;
+                  addDeepUndergroundPit(out, cx, cz, false,
+                          Material.COARSE_DIRT, Material.PACKED_MUD, Material.DIRT, Material.STONE, Material.DEEPSLATE);
 
-                              setArenaBlock(match, x, baseY + 1, z, isPillarSpot ? t.pillarMat : t.seatMat);
-                              setArenaBlock(match, x, baseY + 2, z, isPillarSpot ? t.pillarMat : t.trimMat);
-                              setArenaBlock(match, x, baseY + 3, z, isPillarSpot ? t.lightMat : t.ringAccent);
-
-                              // Invisible vertical barrier ring (open sky — NO ceiling!) so players stay in the 45x45 pit
-                              for (int dy = 4; dy <= BARRIER_TOP_OFFSET; dy++) {
-                                  setArenaBlock(match, x, baseY + dy, z, Material.BARRIER);
-                              }
-                              continue;
+                  for (int dx = -PIT_RADIUS; dx <= PIT_RADIUS; dx++) {
+                      for (int dz = -PIT_RADIUS; dz <= PIT_RADIUS; dz++) {
+                          double d = Math.hypot(dx, dz);
+                          if (d > PIT_RADIUS) continue;
+                          int x = cx + dx, z = cz + dz;
+                          if (Math.abs(dx) <= 2 || Math.abs(dz) <= 2) {
+                              out.add(new BlockPlacement(x, baseY, z, ((dx + dz) & 1) == 0 ? Material.PACKED_MUD : Material.SMOOTH_SANDSTONE));
+                          } else if (Math.abs(d - 24.5) <= 0.8) {
+                              out.add(new BlockPlacement(x, baseY, z, Material.COBBLESTONE));
                           }
+                      }
+                  }
 
-                          // 3. Sweeping Tiered Colosseum Grandstands (r = 24..33, 5 rising tiers)
-                          if (dist <= OUTER_RADIUS - 2.6) {
-                              int tier = (int) ((dist - (PIT_RADIUS + 1.35)) / 2.0); // 0..4
-                              int tierY = baseY + 3 + (tier * 2);
-                              boolean isStepFront = ((int) Math.floor(dist - (PIT_RADIUS + 1.35))) % 2 == 0;
-
-                              // Solid underside + clean stepped seating
-                              setArenaBlock(match, x, tierY - 1, z, t.floorB);
-                              setArenaBlock(match, x, tierY, z, isStepFront ? t.seatMat : t.floorA);
-                              if (tier == 2 && isStepFront) {
-                                  setArenaBlock(match, x, tierY, z, t.trimMat);
-                              }
-                              continue;
-                          }
-
-                          // 4. Grand Colosseum Outer Arched Colonnade (r = 34..36, rising up to Y+23)
+                  for (int dx = -OUTER_RADIUS; dx <= OUTER_RADIUS; dx++) {
+                      for (int dz = -OUTER_RADIUS; dz <= OUTER_RADIUS; dz++) {
+                          double dist = Math.hypot(dx, dz);
+                          if (dist <= PIT_RADIUS || dist > OUTER_RADIUS + 0.5) continue;
+                          int x = cx + dx, z = cz + dz;
                           double angle = Math.atan2(dz, dx);
-                          double archPos = ((angle + Math.PI) / (2.0 * Math.PI)) * 24.0; // 24 grand Roman arches around the stadium!
-                          double frac = archPos - Math.floor(archPos);
-                          boolean isArchPillar = frac < 0.28 || frac > 0.72;
-                          boolean isOuterRim = dist >= OUTER_RADIUS - 0.8;
+                          boolean isGate = Math.abs(dx) <= 4 || Math.abs(dz) <= 4;
 
-                          int wallBase = baseY + 11;
-                          int wallTop = baseY + 23;
-                          for (int y = wallBase; y <= wallTop; y++) {
-                              int relY = y - wallBase;
-                              if (relY == 0 || relY == 1 || relY == 6 || relY == 11 || relY == 12) {
-                                  // Solid horizontal cornices & top crown ring
-                                  Material bandMat = (relY == 6 || relY == 12) ? t.trimMat : (relY == 11 ? t.ringAccent : t.seatMat);
-                                  setArenaBlock(match, x, y, z, bandMat);
-                              } else if (isArchPillar) {
-                                  setArenaBlock(match, x, y, z, isOuterRim ? t.pillarMat : t.seatMat);
-                              } else if (relY == 5 || relY == 10) {
-                                  // Arch lintel curve near top of each archway
-                                  if (frac < 0.36 || frac > 0.64) {
-                                      setArenaBlock(match, x, y, z, t.seatMat);
+                          if (dist <= PIT_RADIUS + 1.5) {
+                              for (int dy = 1; dy <= 5; dy++) {
+                                  Material m;
+                                  if (isGate && dy <= 4 && (Math.abs(dx) <= 2 || Math.abs(dz) <= 2)) {
+                                      m = Material.SMOOTH_SANDSTONE;
+                                  } else if (dy == 5) {
+                                      m = Material.SPRUCE_PLANKS;
+                                  } else if (dy == 1) {
+                                      m = Material.STONE_BRICKS;
+                                  } else {
+                                      m = ((dx + dz) % 4 == 0) ? Material.DARK_OAK_LOG : Material.COBBLESTONE;
+                                  }
+                                  out.add(new BlockPlacement(x, baseY + dy, z, m));
+                              }
+                              for (int dy = 6; dy <= BARRIER_TOP_OFFSET; dy++) {
+                                  out.add(new BlockPlacement(x, baseY + dy, z, Material.BARRIER));
+                              }
+                              continue;
+                          }
+
+                          if (dist <= OUTER_RADIUS - 6.5) {
+                              int tier = (int) ((dist - (PIT_RADIUS + 1.5)) / 1.8);
+                              int ty = baseY + 5 + tier;
+                              out.add(new BlockPlacement(x, ty - 1, z, Material.STONE_BRICKS));
+                              out.add(new BlockPlacement(x, ty, z, (tier % 2 == 0) ? Material.SPRUCE_PLANKS : Material.SMOOTH_SANDSTONE));
+                              continue;
+                          }
+
+                          double archPos = ((angle + Math.PI) / (2.0 * Math.PI)) * 28.0;
+                          double frac = archPos - Math.floor(archPos);
+                          boolean isPillar = frac < 0.26 || frac > 0.74;
+                          int wBase = baseY + 9;
+                          int wTop = baseY + 22;
+
+                          if (dist <= OUTER_RADIUS - 2.5) {
+                              for (int y = wBase; y <= wTop; y++) {
+                                  int ry = y - wBase;
+                                  if (ry == 0 || ry == 6 || ry == 12) {
+                                      out.add(new BlockPlacement(x, y, z, Material.DARK_OAK_PLANKS));
+                                  } else if (ry == 13) {
+                                      out.add(new BlockPlacement(x, y, z, ((int) archPos % 2 == 0) ? Material.RED_WOOL : Material.RED_TERRACOTTA));
+                                  } else if (isPillar) {
+                                      out.add(new BlockPlacement(x, y, z, Material.SANDSTONE));
+                                  } else if (ry == 5 || ry == 11) {
+                                      if (frac < 0.36 || frac > 0.64) out.add(new BlockPlacement(x, y, z, Material.SANDSTONE));
+                                  }
+                              }
+                          } else {
+                              int roofH = baseY + 23 - (int) (dist - (OUTER_RADIUS - 2.5));
+                              out.add(new BlockPlacement(x, roofH, z, Material.RED_NETHER_BRICKS));
+                              out.add(new BlockPlacement(x, roofH - 1, z, Material.SPRUCE_PLANKS));
+                          }
+                      }
+                  }
+
+                  int[][] towers = { {0, -OUTER_RADIUS + 1}, {0, OUTER_RADIUS - 1}, {-OUTER_RADIUS + 1, 0}, {OUTER_RADIUS - 1, 0} };
+                  for (int[] tw : towers) {
+                      int tx = cx + tw[0], tz = cz + tw[1];
+                      for (int dy = 8; dy <= 30; dy++) {
+                          for (int ox = -2; ox <= 2; ox++) {
+                              for (int oz = -2; oz <= 2; oz++) {
+                                  if (Math.abs(ox) == 2 && Math.abs(oz) == 2 && dy > 26) continue;
+                                  boolean edge = Math.abs(ox) == 2 || Math.abs(oz) == 2;
+                                  if (edge || dy == 26) {
+                                      out.add(new BlockPlacement(tx + ox, baseY + dy, tz + oz,
+                                              (dy >= 27) ? Material.RED_TERRACOTTA : (dy % 5 == 0 ? Material.DARK_OAK_LOG : Material.STONE_BRICKS)));
+                                  }
+                              }
+                          }
+                      }
+                      out.add(new BlockPlacement(tx, baseY + 31, tz, Material.GLOWSTONE));
+                  }
+
+                  for (int i = 0; i < 4; i++) {
+                      double a = (i * Math.PI / 2.0) + (Math.PI / 4.0);
+                      int tx = cx + (int) Math.round(Math.cos(a) * (OUTER_RADIUS - 3));
+                      int tz = cz + (int) Math.round(Math.sin(a) * (OUTER_RADIUS - 3));
+                      int ty = baseY + 22;
+                      for (int h = 0; h < 7; h++) out.add(new BlockPlacement(tx, ty + h, tz, Material.SPRUCE_LOG));
+                      for (int ly = 2; ly <= 7; ly++) {
+                          int lr = (ly >= 6) ? 1 : 2;
+                          for (int lx = -lr; lx <= lr; lx++) {
+                              for (int lz = -lr; lz <= lr; lz++) {
+                                  if (Math.abs(lx) + Math.abs(lz) <= lr + 1 && !(lx == 0 && lz == 0 && ly < 7)) {
+                                      out.add(new BlockPlacement(tx + lx, ty + ly, tz + lz, Material.SPRUCE_LEAVES));
                                   }
                               }
                           }
                       }
                   }
+              }
 
-                  // 5. 8 Towering Rim Braziers / Obelisks crowning the Colosseum at the 8 compass points
-                  for (int i = 0; i < 8; i++) {
-                      double a = i * (Math.PI / 4.0);
-                      int bx = cx + (int) Math.round(Math.cos(a) * (OUTER_RADIUS - 1.0));
-                      int bz = cz + (int) Math.round(Math.sin(a) * (OUTER_RADIUS - 1.0));
-                      int topY = baseY + 23;
-                      for (int ddx = -1; ddx <= 1; ddx++) {
-                          for (int ddz = -1; ddz <= 1; ddz++) {
-                              setArenaBlock(match, bx + ddx, topY + 1, bz + ddz, t.pillarMat);
-                              if (Math.abs(ddx) + Math.abs(ddz) <= 1) {
-                                  setArenaBlock(match, bx + ddx, topY + 2, bz + ddz, t.ringAccent);
+              // 2. SHATTERED OBSIDIAN CITADEL — Massive SQUARE fortress built for hardcore Crystal & Anchor PvP!
+              private void buildObsidianCitadel(DuelMatch match, List<BlockPlacement> out) {
+                  int cx = match.centerX, cz = match.centerZ, baseY = ARENA_BASE_Y;
+                  addDeepUndergroundPit(out, cx, cz, true,
+                          Material.DEEPSLATE_TILES, Material.POLISHED_BLACKSTONE, Material.DEEPSLATE, Material.TUFF, Material.DEEPSLATE);
+
+                  for (int dx = -20; dx <= 20; dx += 10) {
+                      for (int dz = -20; dz <= 20; dz += 10) {
+                          for (int ox = -1; ox <= 1; ox++) {
+                              for (int oz = -1; oz <= 1; oz++) {
+                                  out.add(new BlockPlacement(cx + dx + ox, baseY, cz + dz + oz,
+                                          (ox == 0 && oz == 0) ? Material.CRYING_OBSIDIAN : Material.OBSIDIAN));
                               }
                           }
                       }
-                      setArenaBlock(match, bx, topY + 3, bz, t.fireBraziers ? Material.NETHERRACK : t.lightMat);
-                      setArenaBlock(match, bx, topY + 4, bz, t.fireBraziers ? Material.FIRE : t.lightMat);
-                      setArenaBlock(match, bx, topY + 5, bz, t.fireBraziers ? Material.AIR : t.centerMat);
                   }
 
-                  // 6. 4 Sleek Symmetrical PvP Cover Pillars inside the 45x45 pit (at ±11, ±11)
-                  int[][] coverCoords = { {-11, -11}, {11, -11}, {-11, 11}, {11, 11} };
-                  for (int[] c : coverCoords) {
-                      int px = cx + c[0];
-                      int pz = cz + c[1];
-                      setArenaBlock(match, px, baseY + 1, pz, t.pillarMat);
-                      setArenaBlock(match, px, baseY + 2, pz, t.pillarMat);
-                      setArenaBlock(match, px, baseY + 3, pz, t.ringAccent);
-                      setArenaBlock(match, px, baseY + 4, pz, t.lightMat);
+                  int wallInner = PIT_RADIUS + 1;
+                  int wallOuter = OUTER_RADIUS - 2;
+                  for (int dx = -wallOuter; dx <= wallOuter; dx++) {
+                      for (int dz = -wallOuter; dz <= wallOuter; dz++) {
+                          int mDist = Math.max(Math.abs(dx), Math.abs(dz));
+                          if (mDist < wallInner) continue;
+                          int x = cx + dx, z = cz + dz;
+
+                          if (mDist == wallInner) {
+                              for (int dy = 1; dy <= 6; dy++) {
+                                  Material m = (dy == 6) ? Material.AMETHYST_BLOCK
+                                          : ((dx + dz) % 5 == 0 ? Material.CRYING_OBSIDIAN : Material.POLISHED_BLACKSTONE_BRICKS);
+                                  out.add(new BlockPlacement(x, baseY + dy, z, m));
+                              }
+                              for (int dy = 7; dy <= BARRIER_TOP_OFFSET; dy++) {
+                                  out.add(new BlockPlacement(x, baseY + dy, z, Material.BARRIER));
+                              }
+                              continue;
+                          }
+
+                          if (mDist <= wallOuter - 4) {
+                              int step = (mDist - wallInner) / 2;
+                              int sy = baseY + 6 + step;
+                              out.add(new BlockPlacement(x, sy - 1, z, Material.BLACKSTONE));
+                              out.add(new BlockPlacement(x, sy, z, (step % 2 == 0) ? Material.DEEPSLATE_BRICKS : Material.POLISHED_BLACKSTONE));
+                              continue;
+                          }
+
+                          int topY = baseY + 23;
+                          boolean battlement = ((dx + dz) & 1) == 0;
+                          if (mDist == wallOuter || mDist == wallOuter - 3) {
+                              for (int y = baseY + 12; y <= topY; y++) {
+                                  boolean window = (y >= baseY + 15 && y <= baseY + 19) && (Math.abs(dx) % 6 <= 1 || Math.abs(dz) % 6 <= 1);
+                                  out.add(new BlockPlacement(x, y, z, window ? Material.PURPLE_STAINED_GLASS : Material.POLISHED_BLACKSTONE_BRICKS));
+                              }
+                              if (battlement) {
+                                  out.add(new BlockPlacement(x, topY + 1, z, Material.OBSIDIAN));
+                              }
+                          } else {
+                              out.add(new BlockPlacement(x, baseY + 12, z, Material.DEEPSLATE_TILES));
+                              out.add(new BlockPlacement(x, baseY + 21, z, Material.POLISHED_BASALT));
+                          }
+                      }
+                  }
+
+                  int[][] corners = { {-wallOuter + 1, -wallOuter + 1}, {wallOuter - 1, -wallOuter + 1},
+                          {-wallOuter + 1, wallOuter - 1}, {wallOuter - 1, wallOuter - 1} };
+                  for (int[] c : corners) {
+                      int sx = cx + c[0], sz = cz + c[1];
+                      for (int dy = 12; dy <= 34; dy++) {
+                          int r = (dy < 24) ? 3 : ((dy < 30) ? 2 : 1);
+                          for (int ox = -r; ox <= r; ox++) {
+                              for (int oz = -r; oz <= r; oz++) {
+                                  if (Math.abs(ox) == r && Math.abs(oz) == r && dy > 20) continue;
+                                  boolean edge = Math.abs(ox) == r || Math.abs(oz) == r;
+                                  if (edge || dy == 24) {
+                                      out.add(new BlockPlacement(sx + ox, baseY + dy, sz + oz,
+                                              (dy % 6 == 0) ? Material.CRYING_OBSIDIAN : Material.OBSIDIAN));
+                                  }
+                              }
+                          }
+                      }
+                      out.add(new BlockPlacement(sx, baseY + 35, sz, Material.SEA_LANTERN));
+                      out.add(new BlockPlacement(sx, baseY + 36, sz, Material.AMETHYST_BLOCK));
+                      out.add(new BlockPlacement(sx, baseY + 37, sz, Material.AMETHYST_BLOCK));
                   }
               }
+
+              // 3. FROSTFANG GLACIAL CRATER — Organic jagged ice canyon, towering glacier spires & frozen ledges!
+              private void buildFrostfangGlacierCrater(DuelMatch match, List<BlockPlacement> out) {
+                  int cx = match.centerX, cz = match.centerZ, baseY = ARENA_BASE_Y;
+                  addDeepUndergroundPit(out, cx, cz, false,
+                          Material.SNOW_BLOCK, Material.CALCITE, Material.DIORITE, Material.PACKED_ICE, Material.DEEPSLATE);
+
+                  for (int dx = -PIT_RADIUS; dx <= PIT_RADIUS; dx++) {
+                      for (int dz = -PIT_RADIUS; dz <= PIT_RADIUS; dz++) {
+                          double d = Math.hypot(dx, dz);
+                          if (d > PIT_RADIUS) continue;
+                          if (Math.abs(d - 13.0) <= 0.8) {
+                              out.add(new BlockPlacement(cx + dx, baseY, cz + dz, Material.BLUE_ICE));
+                          } else if (d <= 3.5) {
+                              out.add(new BlockPlacement(cx + dx, baseY, cz + dz, d <= 1.5 ? Material.SEA_LANTERN : Material.PRISMARINE_BRICKS));
+                          }
+                      }
+                  }
+
+                  for (int dx = -OUTER_RADIUS; dx <= OUTER_RADIUS; dx++) {
+                      for (int dz = -OUTER_RADIUS; dz <= OUTER_RADIUS; dz++) {
+                          double dist = Math.hypot(dx, dz);
+                          if (dist <= PIT_RADIUS || dist > OUTER_RADIUS + 0.5) continue;
+                          int x = cx + dx, z = cz + dz;
+                          double angle = Math.atan2(dz, dx);
+
+                          if (dist <= PIT_RADIUS + 1.5) {
+                              for (int dy = 1; dy <= 4; dy++) {
+                                  out.add(new BlockPlacement(x, baseY + dy, z,
+                                          (dy == 4) ? Material.SNOW_BLOCK : ((dx + dz) % 3 == 0 ? Material.BLUE_ICE : Material.PACKED_ICE)));
+                              }
+                              for (int dy = 5; dy <= BARRIER_TOP_OFFSET; dy++) {
+                                  out.add(new BlockPlacement(x, baseY + dy, z, Material.BARRIER));
+                              }
+                              continue;
+                          }
+
+                          double wave = Math.sin(angle * 7.0) * 4.5 + Math.cos(angle * 11.0) * 3.0;
+                          double progress = (dist - (PIT_RADIUS + 1.5)) / (OUTER_RADIUS - (PIT_RADIUS + 1.5));
+                          int cliffHeight = (int) Math.round(4.0 + progress * 21.0 + wave * progress);
+                          cliffHeight = Math.max(4, Math.min(30, cliffHeight));
+
+                          for (int dy = Math.max(1, cliffHeight - 4); dy <= cliffHeight; dy++) {
+                              Material m;
+                              if (dy == cliffHeight) m = Material.SNOW_BLOCK;
+                              else if (dy >= cliffHeight - 1) m = Material.PACKED_ICE;
+                              else if ((dx + dz + dy) % 7 == 0) m = Material.SEA_LANTERN;
+                              else m = (dy % 2 == 0) ? Material.BLUE_ICE : Material.CALCITE;
+                              out.add(new BlockPlacement(x, baseY + dy, z, m));
+                          }
+                      }
+                  }
+
+                  for (int i = 0; i < 6; i++) {
+                      double a = i * (Math.PI / 3.0);
+                      double cos = Math.cos(a), sin = Math.sin(a);
+                      for (int step = 0; step <= 14; step++) {
+                          int sx = cx + (int) Math.round(cos * (OUTER_RADIUS - 3 - step * 0.4));
+                          int sz = cz + (int) Math.round(sin * (OUTER_RADIUS - 3 - step * 0.4));
+                          int sy = baseY + 18 + step;
+                          int r = Math.max(0, 2 - step / 5);
+                          for (int ox = -r; ox <= r; ox++) {
+                              for (int oz = -r; oz <= r; oz++) {
+                                  out.add(new BlockPlacement(sx + ox, sy, sz + oz, (step % 3 == 0) ? Material.BLUE_ICE : Material.PACKED_ICE));
+                              }
+                          }
+                      }
+                  }
+              }
+
+              // 4. INFERNAL NETHER FORTRESS — Octagonal fortress with lava-glass waterfalls, gilded rings & blazing fire cauldrons!
+              private void buildInfernalNetherFortress(DuelMatch match, List<BlockPlacement> out) {
+                  int cx = match.centerX, cz = match.centerZ, baseY = ARENA_BASE_Y;
+                  addDeepUndergroundPit(out, cx, cz, false,
+                          Material.NETHER_BRICKS, Material.POLISHED_BLACKSTONE_BRICKS, Material.NETHERRACK, Material.BASALT, Material.BLACKSTONE);
+
+                  for (int dx = -PIT_RADIUS; dx <= PIT_RADIUS; dx++) {
+                      for (int dz = -PIT_RADIUS; dz <= PIT_RADIUS; dz++) {
+                          double d = Math.hypot(dx, dz);
+                          if (d > PIT_RADIUS) continue;
+                          if (Math.abs(d - 16.0) <= 0.7 || Math.abs(d - 6.0) <= 0.7) {
+                              out.add(new BlockPlacement(cx + dx, baseY, cz + dz, Material.GILDED_BLACKSTONE));
+                          } else if (d <= 2.5) {
+                              out.add(new BlockPlacement(cx + dx, baseY, cz + dz, Material.GOLD_BLOCK));
+                          }
+                      }
+                  }
+
+                  for (int dx = -OUTER_RADIUS; dx <= OUTER_RADIUS; dx++) {
+                      for (int dz = -OUTER_RADIUS; dz <= OUTER_RADIUS; dz++) {
+                          double dist = Math.hypot(dx, dz);
+                          double octDist = Math.max(Math.max(Math.abs(dx), Math.abs(dz)), (Math.abs(dx) + Math.abs(dz)) * 0.7071);
+                          if (dist <= PIT_RADIUS || octDist > OUTER_RADIUS - 1.0) continue;
+                          int x = cx + dx, z = cz + dz;
+
+                          if (dist <= PIT_RADIUS + 1.5) {
+                              for (int dy = 1; dy <= 5; dy++) {
+                                  out.add(new BlockPlacement(x, baseY + dy, z,
+                                          (dy == 5) ? Material.GILDED_BLACKSTONE : Material.RED_NETHER_BRICKS));
+                              }
+                              for (int dy = 6; dy <= BARRIER_TOP_OFFSET; dy++) {
+                                  out.add(new BlockPlacement(x, baseY + dy, z, Material.BARRIER));
+                              }
+                              continue;
+                          }
+
+                          if (octDist <= OUTER_RADIUS - 5.5) {
+                              int tier = (int) ((octDist - PIT_RADIUS) / 2.5);
+                              int ty = baseY + 6 + tier * 2;
+                              out.add(new BlockPlacement(x, ty - 1, z, Material.BLACKSTONE));
+                              out.add(new BlockPlacement(x, ty, z, (tier % 2 == 0) ? Material.NETHER_BRICKS : Material.CRIMSON_PLANKS));
+                              continue;
+                          }
+
+                          int wBase = baseY + 10;
+                          int wTop = baseY + 25;
+                          boolean isWaterfall = (Math.abs(dx) <= 1 || Math.abs(dz) <= 1 || Math.abs(Math.abs(dx) - Math.abs(dz)) <= 1);
+                          for (int y = wBase; y <= wTop; y++) {
+                              int ry = y - wBase;
+                              if (isWaterfall && ry >= 1 && ry <= 13) {
+                                  out.add(new BlockPlacement(x, y, z, (octDist >= OUTER_RADIUS - 2.5) ? Material.SHROOMLIGHT : Material.ORANGE_STAINED_GLASS));
+                              } else if (ry == 0 || ry == 7 || ry == 14 || ry == 15) {
+                                  out.add(new BlockPlacement(x, y, z, (ry == 15) ? Material.GILDED_BLACKSTONE : Material.RED_NETHER_BRICKS));
+                              } else if (octDist >= OUTER_RADIUS - 2.2) {
+                                  out.add(new BlockPlacement(x, y, z, Material.POLISHED_BLACKSTONE_BRICKS));
+                              }
+                          }
+                      }
+                  }
+
+                  for (int i = 0; i < 8; i++) {
+                      double a = (i * Math.PI / 4.0) + (Math.PI / 8.0);
+                      int bx = cx + (int) Math.round(Math.cos(a) * (OUTER_RADIUS - 3));
+                      int bz = cz + (int) Math.round(Math.sin(a) * (OUTER_RADIUS - 3));
+                      int topY = baseY + 25;
+                      for (int ox = -1; ox <= 1; ox++) {
+                          for (int oz = -1; oz <= 1; oz++) {
+                              out.add(new BlockPlacement(bx + ox, topY + 1, bz + oz, Material.GILDED_BLACKSTONE));
+                          }
+                      }
+                      out.add(new BlockPlacement(bx, topY + 2, bz, Material.NETHERRACK));
+                      out.add(new BlockPlacement(bx, topY + 3, bz, Material.FIRE));
+                  }
+              }
+
+              // 5. END VOID SKY-TEMPLE — Floating purpur spires, amethyst star floor, hovering mid-air islands & end beacons!
+              private void buildEndVoidSkyTemple(DuelMatch match, List<BlockPlacement> out) {
+                  int cx = match.centerX, cz = match.centerZ, baseY = ARENA_BASE_Y;
+                  addDeepUndergroundPit(out, cx, cz, false,
+                          Material.END_STONE_BRICKS, Material.PURPUR_BLOCK, Material.END_STONE, Material.OBSIDIAN, Material.END_STONE);
+
+                  for (int dx = -PIT_RADIUS; dx <= PIT_RADIUS; dx++) {
+                      for (int dz = -PIT_RADIUS; dz <= PIT_RADIUS; dz++) {
+                          double d = Math.hypot(dx, dz);
+                          if (d > PIT_RADIUS) continue;
+                          if (Math.abs(Math.abs(dx) - Math.abs(dz)) <= 1 && d < 22) {
+                              out.add(new BlockPlacement(cx + dx, baseY, cz + dz, Material.AMETHYST_BLOCK));
+                          } else if (d <= 3.5) {
+                              out.add(new BlockPlacement(cx + dx, baseY, cz + dz, d <= 1.5 ? Material.PEARLESCENT_FROGLIGHT : Material.PURPUR_PILLAR));
+                          }
+                      }
+                  }
+
+                  for (int dx = -OUTER_RADIUS; dx <= OUTER_RADIUS; dx++) {
+                      for (int dz = -OUTER_RADIUS; dz <= OUTER_RADIUS; dz++) {
+                          double dist = Math.hypot(dx, dz);
+                          if (dist <= PIT_RADIUS || dist > OUTER_RADIUS) continue;
+                          int x = cx + dx, z = cz + dz;
+
+                          if (dist <= PIT_RADIUS + 1.5) {
+                              out.add(new BlockPlacement(x, baseY + 1, z, Material.OBSIDIAN));
+                              out.add(new BlockPlacement(x, baseY + 2, z, Material.PURPUR_BLOCK));
+                              out.add(new BlockPlacement(x, baseY + 3, z, ((dx + dz) % 4 == 0) ? Material.PEARLESCENT_FROGLIGHT : Material.AMETHYST_BLOCK));
+                              for (int dy = 4; dy <= BARRIER_TOP_OFFSET; dy++) {
+                                  out.add(new BlockPlacement(x, baseY + dy, z, Material.BARRIER));
+                              }
+                          } else if (Math.abs(dist - 34.0) <= 1.2) {
+                              out.add(new BlockPlacement(x, baseY + 8, z, Material.END_STONE_BRICKS));
+                              out.add(new BlockPlacement(x, baseY + 9, z, Material.PURPUR_BLOCK));
+                          }
+                      }
+                  }
+
+                  for (int i = 0; i < 8; i++) {
+                      double a = i * (Math.PI / 4.0);
+                      int ix = cx + (int) Math.round(Math.cos(a) * 35.0);
+                      int iz = cz + (int) Math.round(Math.sin(a) * 35.0);
+                      int iy = baseY + 10 + (i % 2 == 0 ? 4 : 0);
+
+                      for (int ox = -3; ox <= 3; ox++) {
+                          for (int oz = -3; oz <= 3; oz++) {
+                              int d2 = ox * ox + oz * oz;
+                              if (d2 <= 9) out.add(new BlockPlacement(ix + ox, iy, iz + oz, Material.END_STONE_BRICKS));
+                              if (d2 <= 5) out.add(new BlockPlacement(ix + ox, iy - 1, iz + oz, Material.END_STONE));
+                              if (d2 <= 2) out.add(new BlockPlacement(ix + ox, iy - 2, iz + oz, Material.END_STONE));
+                          }
+                      }
+                      int towerH = (i % 2 == 0) ? 16 : 11;
+                      for (int h = 1; h <= towerH; h++) {
+                          for (int ox = -1; ox <= 1; ox++) {
+                              for (int oz = -1; oz <= 1; oz++) {
+                                  boolean edge = Math.abs(ox) == 1 || Math.abs(oz) == 1;
+                                  if (edge || h == towerH) {
+                                      Material tm = (h == towerH) ? Material.MAGENTA_STAINED_GLASS
+                                              : ((h % 4 == 0) ? Material.AMETHYST_BLOCK : Material.PURPUR_PILLAR);
+                                      out.add(new BlockPlacement(ix + ox, iy + h, iz + oz, tm));
+                                  }
+                              }
+                          }
+                      }
+                      out.add(new BlockPlacement(ix, iy + towerH + 1, iz, Material.PEARLESCENT_FROGLIGHT));
+                      out.add(new BlockPlacement(ix, iy + towerH + 2, iz, Material.END_ROD));
+                      out.add(new BlockPlacement(ix, iy + towerH + 3, iz, Material.END_ROD));
+                  }
+              }
+
+              // ==================== ZERO-LAG SLICED CLEANUP ====================
 
               private void clearStadiumImmediate(DuelMatch match) {
                   if (duelWorld == null) return;
                   removeArenaEntities(match);
-                  for (long[] pos : match.placedBlocks) {
-                      duelWorld.getBlockAt((int) pos[0], (int) pos[1], (int) pos[2]).setType(Material.AIR, false);
+                  for (int[] pos : match.playerPlacedBlocks) {
+                      duelWorld.getBlockAt(pos[0], pos[1], pos[2]).setType(Material.AIR, false);
                   }
-                  // Also clear any player-placed blocks inside the pit
-                  int cx = match.centerX, cz = match.centerZ;
-                  for (int dx = -PIT_RADIUS; dx <= PIT_RADIUS; dx++) {
-                      for (int dz = -PIT_RADIUS; dz <= PIT_RADIUS; dz++) {
-                          if (dx * dx + dz * dz > PIT_RADIUS * PIT_RADIUS) continue;
-                          for (int y = ARENA_BASE_Y + 1; y <= ARENA_BASE_Y + BARRIER_TOP_OFFSET - 1; y++) {
-                              Block b = duelWorld.getBlockAt(cx + dx, y, cz + dz);
-                              if (!b.getType().isAir()) b.setType(Material.AIR, false);
-                          }
-                      }
+                  for (int[] pos : match.arenaBlocks) {
+                      duelWorld.getBlockAt(pos[0], pos[1], pos[2]).setType(Material.AIR, false);
                   }
-                  match.placedBlocks.clear();
+                  match.playerPlacedBlocks.clear();
+                  match.arenaBlocks.clear();
                   usedSlots.remove(match.slotIndex);
               }
 
@@ -830,38 +1190,28 @@ jobs:
                   }
                   removeArenaEntities(match);
 
-                  // Collect any player-placed PvP blocks inside the pit first
-                  List<long[]> toClear = new ArrayList<>(match.placedBlocks);
-                  int cx = match.centerX, cz = match.centerZ;
-                  for (int dx = -PIT_RADIUS; dx <= PIT_RADIUS; dx++) {
-                      for (int dz = -PIT_RADIUS; dz <= PIT_RADIUS; dz++) {
-                          if (dx * dx + dz * dz > PIT_RADIUS * PIT_RADIUS) continue;
-                          for (int y = ARENA_BASE_Y + 1; y <= ARENA_BASE_Y + 14; y++) {
-                              Block b = duelWorld.getBlockAt(cx + dx, y, cz + dz);
-                              if (!b.getType().isAir()) {
-                                  toClear.add(new long[]{cx + dx, y, cz + dz});
-                              }
-                          }
-                      }
-                  }
-                  match.placedBlocks.clear();
+                  List<int[]> toClear = new ArrayList<>(match.arenaBlocks.size() + match.playerPlacedBlocks.size());
+                  toClear.addAll(match.playerPlacedBlocks);
+                  toClear.addAll(match.arenaBlocks);
+                  match.playerPlacedBlocks.clear();
+                  match.arenaBlocks.clear();
 
-                  // Clear 4,500 blocks per tick so huge Colosseum cleanup causes 0 ms TPS drop
+                  // Clear in smooth 2,200-block slices per tick (zero TPS drop, zero /home or /rtp lag!)
                   new BukkitRunnable() {
                       int idx = 0;
-                      final int batchSize = 4500;
 
                       @Override
                       public void run() {
-                          int end = Math.min(idx + batchSize, toClear.size());
+                          int end = Math.min(idx + CLEAR_BATCH_PER_TICK, toClear.size());
                           for (; idx < end; idx++) {
-                              long[] pos = toClear.get(idx);
-                              Block b = duelWorld.getBlockAt((int) pos[0], (int) pos[1], (int) pos[2]);
+                              int[] pos = toClear.get(idx);
+                              Block b = duelWorld.getBlockAt(pos[0], pos[1], pos[2]);
                               if (!b.getType().isAir()) {
                                   b.setType(Material.AIR, false);
                               }
                           }
                           if (idx >= toClear.size()) {
+                              unloadArenaChunks(match);
                               usedSlots.remove(match.slotIndex);
                               cancel();
                           }
@@ -869,17 +1219,65 @@ jobs:
                   }.runTaskTimer(this, 1L, 1L);
               }
 
+              private void unloadArenaChunks(DuelMatch match) {
+                  if (duelWorld == null) return;
+                  int minCx = (match.centerX - OUTER_RADIUS - 16) >> 4;
+                  int maxCx = (match.centerX + OUTER_RADIUS + 16) >> 4;
+                  int minCz = (match.centerZ - OUTER_RADIUS - 16) >> 4;
+                  int maxCz = (match.centerZ + OUTER_RADIUS + 16) >> 4;
+                  for (int cx = minCx; cx <= maxCx; cx++) {
+                      for (int cz = minCz; cz <= maxCz; cz++) {
+                          if (duelWorld.isChunkLoaded(cx, cz)) {
+                              duelWorld.unloadChunkRequest(cx, cz);
+                          }
+                      }
+                  }
+              }
+
               private void removeArenaEntities(DuelMatch match) {
                   if (duelWorld == null) return;
-                  Location centerLoc = new Location(duelWorld, match.centerX, ARENA_BASE_Y + 8, match.centerZ);
-                  for (Entity ent : duelWorld.getNearbyEntities(centerLoc, OUTER_RADIUS + 4, BARRIER_TOP_OFFSET + 6, OUTER_RADIUS + 4)) {
+                  Location centerLoc = new Location(duelWorld, match.centerX, ARENA_BASE_Y + 4, match.centerZ);
+                  for (Entity ent : duelWorld.getNearbyEntities(centerLoc, OUTER_RADIUS + 6, BARRIER_TOP_OFFSET + UNDERGROUND_DEPTH + 6, OUTER_RADIUS + 6)) {
                       if (!(ent instanceof Player)) {
                           ent.remove();
                       }
                   }
               }
 
-              // ==================== DUEL PROTECTION & EVENTS ====================
+              // ==================== DUEL PROTECTION, CRYSTAL & ANCHOR PVP EVENTS ====================
+
+              private DuelMatch findMatchByLocation(Location loc) {
+                  if (loc == null || !duelWorld.equals(loc.getWorld())) return null;
+                  for (DuelMatch m : activeMatches) {
+                      if (Math.abs(loc.getBlockX() - m.centerX) <= OUTER_RADIUS + 4
+                              && Math.abs(loc.getBlockZ() - m.centerZ) <= OUTER_RADIUS + 4) {
+                          return m;
+                      }
+                  }
+                  return null;
+              }
+
+              @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+              public void onEntityExplode(EntityExplodeEvent event) {
+                  if (duelWorld == null || !duelWorld.equals(event.getLocation().getWorld())) return;
+                  DuelMatch match = findMatchByLocation(event.getLocation());
+                  if (match == null || match.state == DuelState.PREPARING || match.state == DuelState.COUNTDOWN) {
+                      event.blockList().clear();
+                      return;
+                  }
+                  event.blockList().removeIf(b -> !match.isEditableInterior(b.getLocation()));
+              }
+
+              @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+              public void onBlockExplode(BlockExplodeEvent event) {
+                  if (duelWorld == null || !duelWorld.equals(event.getBlock().getWorld())) return;
+                  DuelMatch match = findMatchByLocation(event.getBlock().getLocation());
+                  if (match == null || match.state == DuelState.PREPARING || match.state == DuelState.COUNTDOWN) {
+                      event.blockList().clear();
+                      return;
+                  }
+                  event.blockList().removeIf(b -> !match.isEditableInterior(b.getLocation()));
+              }
 
               @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
               public void onMoveDuringCountdown(PlayerMoveEvent event) {
@@ -897,7 +1295,7 @@ jobs:
               public void onDamageDuringCountdown(EntityDamageEvent event) {
                   if (!(event.getEntity() instanceof Player p)) return;
                   DuelMatch match = fightingDuelsByPlayer.get(p.getUniqueId());
-                  if (match != null && match.state == DuelState.COUNTDOWN) {
+                  if (match != null && (match.state == DuelState.COUNTDOWN || match.state == DuelState.PREPARING)) {
                       event.setCancelled(true);
                   }
               }
@@ -905,7 +1303,6 @@ jobs:
               @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
               public void onDuelCommand(PlayerCommandPreprocessEvent event) {
                   Player p = event.getPlayer();
-                  // Only lock teleport commands during COUNTDOWN or FIGHTING — winners in LOOTING are 100% free!
                   DuelMatch match = fightingDuelsByPlayer.get(p.getUniqueId());
                   if (match == null) return;
 
@@ -927,9 +1324,8 @@ jobs:
                   Player p = event.getPlayer();
                   if (allowedPluginTeleports.contains(p.getUniqueId())) return;
 
-                  // Block plugin/command teleports ONLY while COUNTDOWN or FIGHTING
                   DuelMatch fighting = fightingDuelsByPlayer.get(p.getUniqueId());
-                  if (fighting != null) {
+                  if (fighting != null && (fighting.state == DuelState.COUNTDOWN || fighting.state == DuelState.FIGHTING)) {
                       PlayerTeleportEvent.TeleportCause cause = event.getCause();
                       if (cause == PlayerTeleportEvent.TeleportCause.PLUGIN || cause == PlayerTeleportEvent.TeleportCause.COMMAND) {
                           event.setCancelled(true);
@@ -939,12 +1335,11 @@ jobs:
                       return;
                   }
 
-                  // If a winner teleports out of their loot arena (/home, /rtp, /tpa, etc.), silently clean up the arena!
                   DuelMatch looting = lootingDuelsByWinner.get(p.getUniqueId());
                   if (looting != null && event.getTo() != null) {
                       if (!duelWorld.equals(event.getTo().getWorld()) || !looting.isInsidePit(event.getTo())) {
                           lootingDuelsByWinner.remove(p.getUniqueId(), looting);
-                          Bukkit.getScheduler().runTask(this, () -> cleanupMatchAsync(looting));
+                          scheduleDelayedCleanup(looting, 40L);
                       }
                   }
               }
@@ -955,7 +1350,7 @@ jobs:
                   DuelMatch looting = lootingDuelsByWinner.get(p.getUniqueId());
                   if (looting != null && !p.getWorld().equals(duelWorld)) {
                       lootingDuelsByWinner.remove(p.getUniqueId(), looting);
-                      cleanupMatchAsync(looting);
+                      scheduleDelayedCleanup(looting, 40L);
                   }
               }
 
@@ -965,7 +1360,8 @@ jobs:
                   DuelMatch match = fightingDuelsByPlayer.get(p.getUniqueId());
                   if (match == null) match = lootingDuelsByWinner.get(p.getUniqueId());
                   if (match == null) return;
-                  if (match.state == DuelState.COUNTDOWN || !match.isEditableInterior(event.getBlock().getLocation())) {
+                  if (match.state == DuelState.COUNTDOWN || match.state == DuelState.PREPARING
+                          || !match.isEditableInterior(event.getBlock().getLocation())) {
                       event.setCancelled(true);
                   }
               }
@@ -976,9 +1372,13 @@ jobs:
                   DuelMatch match = fightingDuelsByPlayer.get(p.getUniqueId());
                   if (match == null) match = lootingDuelsByWinner.get(p.getUniqueId());
                   if (match == null) return;
-                  if (match.state == DuelState.COUNTDOWN || !match.isEditableInterior(event.getBlock().getLocation())) {
+                  Block b = event.getBlock();
+                  if (match.state == DuelState.COUNTDOWN || match.state == DuelState.PREPARING
+                          || !match.isEditableInterior(b.getLocation())) {
                       event.setCancelled(true);
+                      return;
                   }
+                  match.playerPlacedBlocks.add(new int[]{b.getX(), b.getY(), b.getZ()});
               }
 
               @EventHandler(priority = EventPriority.HIGHEST)
@@ -994,7 +1394,7 @@ jobs:
                   }
                   DuelMatch looting = lootingDuelsByWinner.remove(dead.getUniqueId());
                   if (looting != null) {
-                      cleanupMatchAsync(looting);
+                      scheduleDelayedCleanup(looting, 40L);
                   }
               }
 
@@ -1006,16 +1406,22 @@ jobs:
 
                   DuelMatch match = fightingDuelsByPlayer.get(uid);
                   if (match != null) {
-                      p.setHealth(0.0);
-                      UUID winnerId = match.getOpponent(uid);
-                      if (winnerId != null) {
-                          declareWinner(match, winnerId);
+                      if (match.state == DuelState.COUNTDOWN || match.state == DuelState.FIGHTING) {
+                          p.setHealth(0.0);
+                          UUID winnerId = match.getOpponent(uid);
+                          if (winnerId != null) {
+                              declareWinner(match, winnerId);
+                          }
+                      } else {
+                          fightingDuelsByPlayer.remove(match.p1);
+                          fightingDuelsByPlayer.remove(match.p2);
+                          scheduleDelayedCleanup(match, 20L);
                       }
                       return;
                   }
                   DuelMatch looting = lootingDuelsByWinner.remove(uid);
                   if (looting != null) {
-                      cleanupMatchAsync(looting);
+                      scheduleDelayedCleanup(looting, 40L);
                   }
               }
 
@@ -1042,6 +1448,6 @@ jobs:
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
         with:
-          name: StrudsDuels-1.1.0
-          path: target/StrudsDuels-1.1.0.jar
+          name: StrudsDuels-1.2.0
+          path: target/StrudsDuels-1.2.0.jar
           if-no-files-found: error
