@@ -1,0 +1,875 @@
+name: Build StrudsDuels JAR
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Generate Plugin Source & Config
+        run: |
+          rm -rf src target pom.xml
+          mkdir -p src/main/java/com/strudsen/duels src/main/resources
+
+          cat << 'EOF' > src/main/resources/plugin.yml
+          name: StrudsDuels
+          version: 1.0.0
+          main: com.strudsen.duels.StrudsDuels
+          api-version: '1.21'
+          description: Random 1v1 /duel matchmaking with 5 procedural stadiums, 60s loot/sell phase, async 25k x 25k RTP, and auto-vanishing arenas
+          softdepend: [StrudsCombat, StrudEconomy, StrudSMPCore]
+          commands:
+            duel:
+              description: Join or leave the random 1v1 Duel queue
+              usage: /duel [leave|status]
+              aliases: [duels, 1v1]
+          EOF
+
+          cat << 'EOF' > pom.xml
+          <project xmlns="http://maven.apache.org/POM/4.0.0"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+              <modelVersion>4.0.0</modelVersion>
+              <groupId>com.strudsen</groupId>
+              <artifactId>StrudsDuels</artifactId>
+              <version>1.0.0</version>
+              <packaging>jar</packaging>
+              <properties>
+                  <maven.compiler.source>21</maven.compiler.source>
+                  <maven.compiler.target>21</maven.compiler.target>
+                  <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+              </properties>
+              <repositories>
+                  <repository>
+                      <id>papermc</id>
+                      <url>https://repo.papermc.io/repository/maven-public/</url>
+                  </repository>
+              </repositories>
+              <dependencies>
+                  <dependency>
+                      <groupId>io.papermc.paper</groupId>
+                      <artifactId>paper-api</artifactId>
+                      <version>1.21.4-R0.1-SNAPSHOT</version>
+                      <scope>provided</scope>
+                  </dependency>
+              </dependencies>
+              <build>
+                  <plugins>
+                      <plugin>
+                          <groupId>org.apache.maven.plugins</groupId>
+                          <artifactId>maven-compiler-plugin</artifactId>
+                          <version>3.13.0</version>
+                      </plugin>
+                  </plugins>
+              </build>
+          </project>
+          EOF
+
+          cat << 'EOF' > src/main/java/com/strudsen/duels/StrudsDuels.java
+          package com.strudsen.duels;
+
+          import net.kyori.adventure.text.Component;
+          import net.kyori.adventure.text.format.NamedTextColor;
+          import net.kyori.adventure.text.format.TextColor;
+          import net.kyori.adventure.text.format.TextDecoration;
+          import net.kyori.adventure.title.Title;
+          import org.bukkit.Bukkit;
+          import org.bukkit.Chunk;
+          import org.bukkit.Difficulty;
+          import org.bukkit.GameRule;
+          import org.bukkit.Location;
+          import org.bukkit.Material;
+          import org.bukkit.Sound;
+          import org.bukkit.World;
+          import org.bukkit.WorldCreator;
+          import org.bukkit.block.Block;
+          import org.bukkit.command.Command;
+          import org.bukkit.command.CommandExecutor;
+          import org.bukkit.command.CommandSender;
+          import org.bukkit.command.TabCompleter;
+          import org.bukkit.entity.Entity;
+          import org.bukkit.entity.Player;
+          import org.bukkit.event.EventHandler;
+          import org.bukkit.event.EventPriority;
+          import org.bukkit.event.Listener;
+          import org.bukkit.event.block.BlockBreakEvent;
+          import org.bukkit.event.block.BlockPlaceEvent;
+          import org.bukkit.event.entity.EntityDamageEvent;
+          import org.bukkit.event.entity.PlayerDeathEvent;
+          import org.bukkit.event.player.PlayerCommandPreprocessEvent;
+          import org.bukkit.event.player.PlayerMoveEvent;
+          import org.bukkit.event.player.PlayerQuitEvent;
+          import org.bukkit.event.player.PlayerTeleportEvent;
+          import org.bukkit.generator.ChunkGenerator;
+          import org.bukkit.plugin.Plugin;
+          import org.bukkit.plugin.java.JavaPlugin;
+          import org.jetbrains.annotations.NotNull;
+          import org.jetbrains.annotations.Nullable;
+
+          import java.lang.reflect.Method;
+          import java.time.Duration;
+          import java.util.*;
+          import java.util.concurrent.ThreadLocalRandom;
+
+          public class StrudsDuels extends JavaPlugin implements CommandExecutor, TabCompleter, Listener {
+
+              private static final String DUEL_WORLD_NAME = "struds_duels";
+              private static final int ARENA_RADIUS = 17;          // 35x35 footprint
+              private static final int ARENA_HEIGHT = 18;          // 18 blocks tall
+              private static final int ARENA_BASE_Y = 100;
+              private static final int ARENA_SLOT_SPACING = 500;
+              private static final int COUNTDOWN_SECONDS = 5;
+              private static final int LOOT_PHASE_SECONDS = 60;
+              private static final int RTP_HALF_BORDER = 12_400;   // Safely inside 25k x 25k (-12,500 to +12,500)
+
+              private static final TextColor DARK_PINK = TextColor.color(0xD63384);
+              private static final TextColor PURPLE = TextColor.color(0xA855F7);
+
+              private static final Set<String> BLOCKED_TELEPORT_COMMANDS = Set.of(
+                      "home", "homes", "sethome", "delhome",
+                      "rtp", "rtpqueue", "rtpq",
+                      "tpa", "tpahere", "tpaccept", "tpyes", "tpauto", "autotp",
+                      "etpa", "etpahere", "etpaccept",
+                      "spawn", "warp", "warps", "back", "tp", "tpo"
+              );
+
+              private enum StadiumTheme {
+                  COLOSSEUM("Roman Colosseum", NamedTextColor.GOLD,
+                          Material.SMOOTH_SANDSTONE, Material.SANDSTONE, Material.CHISELED_SANDSTONE,
+                          Material.QUARTZ_PILLAR, Material.RED_TERRACOTTA, Material.GLOWSTONE),
+                  CRYSTAL_PIT("Obsidian Crystal Pit", NamedTextColor.DARK_PURPLE,
+                          Material.DEEPSLATE_TILES, Material.OBSIDIAN, Material.CRYING_OBSIDIAN,
+                          Material.POLISHED_BASALT, Material.PURPLE_STAINED_GLASS, Material.SOUL_LANTERN),
+                  FROZEN_GLACIER("Frozen Glacier Arena", NamedTextColor.AQUA,
+                          Material.PACKED_ICE, Material.SNOW_BLOCK, Material.BLUE_ICE,
+                          Material.SPRUCE_LOG, Material.LIGHT_BLUE_STAINED_GLASS, Material.SEA_LANTERN),
+                  NETHER_BASTION("Nether Bastion", NamedTextColor.RED,
+                          Material.POLISHED_BLACKSTONE_BRICKS, Material.BLACKSTONE, Material.GILDED_BLACKSTONE,
+                          Material.CRACKED_POLISHED_BLACKSTONE_BRICKS, Material.CRIMSON_PLANKS, Material.SHROOMLIGHT),
+                  END_SPIRE("End Void Spire", NamedTextColor.LIGHT_PURPLE,
+                          Material.END_STONE_BRICKS, Material.PURPUR_BLOCK, Material.AMETHYST_BLOCK,
+                          Material.PURPUR_PILLAR, Material.OBSIDIAN, Material.END_ROD);
+
+                  final String displayName;
+                  final NamedTextColor color;
+                  final Material floorA;
+                  final Material floorB;
+                  final Material accent;
+                  final Material pillar;
+                  final Material wallTrim;
+                  final Material light;
+
+                  StadiumTheme(String displayName, NamedTextColor color, Material floorA, Material floorB,
+                               Material accent, Material pillar, Material wallTrim, Material light) {
+                      this.displayName = displayName;
+                      this.color = color;
+                      this.floorA = floorA;
+                      this.floorB = floorB;
+                      this.accent = accent;
+                      this.pillar = pillar;
+                      this.wallTrim = wallTrim;
+                      this.light = light;
+                  }
+              }
+
+              private enum DuelState { COUNTDOWN, FIGHTING, LOOTING, FINISHED }
+
+              private static final class DuelMatch {
+                  final int slotIndex;
+                  final int centerX;
+                  final int centerZ;
+                  final StadiumTheme theme;
+                  final UUID p1;
+                  final UUID p2;
+                  DuelState state = DuelState.COUNTDOWN;
+                  int timerSeconds = COUNTDOWN_SECONDS;
+                  UUID winner = null;
+                  boolean rtpInProgress = false;
+
+                  DuelMatch(int slotIndex, StadiumTheme theme, UUID p1, UUID p2) {
+                      this.slotIndex = slotIndex;
+                      this.centerX = slotIndex * ARENA_SLOT_SPACING;
+                      this.centerZ = 0;
+                      this.theme = theme;
+                      this.p1 = p1;
+                      this.p2 = p2;
+                  }
+
+                  UUID getOpponent(UUID id) {
+                      if (p1.equals(id)) return p2;
+                      if (p2.equals(id)) return p1;
+                      return null;
+                  }
+
+                  boolean isInsideArena(Location loc) {
+                      if (loc == null || loc.getWorld() == null) return false;
+                      return Math.abs(loc.getBlockX() - centerX) <= ARENA_RADIUS
+                              && Math.abs(loc.getBlockZ() - centerZ) <= ARENA_RADIUS
+                              && loc.getBlockY() >= ARENA_BASE_Y - 1
+                              && loc.getBlockY() <= ARENA_BASE_Y + ARENA_HEIGHT + 1;
+                  }
+
+                  boolean isEditableInterior(Location loc) {
+                      int dx = Math.abs(loc.getBlockX() - centerX);
+                      int dz = Math.abs(loc.getBlockZ() - centerZ);
+                      int y = loc.getBlockY();
+                      return dx <= ARENA_RADIUS - 1 && dz <= ARENA_RADIUS - 1
+                              && y >= ARENA_BASE_Y + 1 && y <= ARENA_BASE_Y + ARENA_HEIGHT - 1;
+                  }
+              }
+
+              private World duelWorld;
+              private final LinkedHashSet<UUID> queue = new LinkedHashSet<>();
+              private final Map<UUID, DuelMatch> activeDuelsByPlayer = new HashMap<>();
+              private final Set<DuelMatch> activeMatches = new HashSet<>();
+              private final Set<Integer> usedSlots = new HashSet<>();
+              private final Set<UUID> allowedPluginTeleports = new HashSet<>();
+
+              @Override
+              public void onEnable() {
+                  duelWorld = createOrLoadVoidWorld();
+
+                  if (getCommand("duel") != null) {
+                      getCommand("duel").setExecutor(this);
+                      getCommand("duel").setTabCompleter(this);
+                  }
+                  getServer().getPluginManager().registerEvents(this, this);
+
+                  // 1-second tick for countdowns and 60s loot phase timers
+                  Bukkit.getScheduler().runTaskTimer(this, this::tickMatches, 20L, 20L);
+                  getLogger().info("StrudsDuels v1.0.0 enabled! 5 procedural stadiums, 60s loot phase & 25k x 25k async RTP active.");
+              }
+
+              @Override
+              public void onDisable() {
+                  // Safely return any players still in the duel world to Overworld spawn & wipe arenas
+                  World overworld = getOverworld();
+                  for (DuelMatch match : new ArrayList<>(activeMatches)) {
+                      for (UUID uid : List.of(match.p1, match.p2)) {
+                          Player p = Bukkit.getPlayer(uid);
+                          if (p != null && p.isOnline() && p.getWorld().equals(duelWorld) && overworld != null) {
+                              p.teleport(overworld.getSpawnLocation());
+                          }
+                      }
+                      clearStadium(match);
+                  }
+                  activeMatches.clear();
+                  activeDuelsByPlayer.clear();
+                  usedSlots.clear();
+                  queue.clear();
+              }
+
+              private World createOrLoadVoidWorld() {
+                  World existing = Bukkit.getWorld(DUEL_WORLD_NAME);
+                  if (existing != null) {
+                      configureDuelWorld(existing);
+                      return existing;
+                  }
+                  WorldCreator wc = new WorldCreator(DUEL_WORLD_NAME);
+                  wc.generator(new VoidChunkGenerator());
+                  wc.generateStructures(false);
+                  World w = wc.createWorld();
+                  if (w != null) configureDuelWorld(w);
+                  return w;
+              }
+
+              private void configureDuelWorld(World w) {
+                  w.setDifficulty(Difficulty.HARD);
+                  w.setPVP(true);
+                  w.setAutoSave(false);
+                  w.setGameRule(GameRule.DO_MOB_SPAWNING, false);
+                  w.setGameRule(GameRule.DO_DAYLIGHT_CYCLE, false);
+                  w.setGameRule(GameRule.DO_WEATHER_CYCLE, false);
+                  w.setGameRule(GameRule.KEEP_INVENTORY, false);
+                  w.setGameRule(GameRule.ANNOUNCE_ADVANCEMENTS, false);
+                  w.setTime(6000L);
+              }
+
+              private World getOverworld() {
+                  World w = Bukkit.getWorld("world");
+                  if (w != null) return w;
+                  for (World candidate : Bukkit.getWorlds()) {
+                      if (candidate.getEnvironment() == World.Environment.NORMAL && !candidate.getName().equals(DUEL_WORLD_NAME)) {
+                          return candidate;
+                      }
+                  }
+                  return Bukkit.getWorlds().isEmpty() ? null : Bukkit.getWorlds().get(0);
+              }
+
+              private boolean isInCombat(Player p) {
+                  Plugin combat = Bukkit.getPluginManager().getPlugin("StrudsCombat");
+                  if (combat != null && combat.isEnabled()) {
+                      try {
+                          Method m = combat.getClass().getMethod("isInCombat", Player.class);
+                          Object res = m.invoke(combat, p);
+                          if (Boolean.TRUE.equals(res)) return true;
+                      } catch (Throwable ignored) {}
+                  }
+                  return false;
+              }
+
+              // ==================== COMMANDS ====================
+
+              @Override
+              public boolean onCommand(@NotNull CommandSender sender, @NotNull Command command, @NotNull String label, @NotNull String[] args) {
+                  if (!(sender instanceof Player p)) {
+                      sender.sendMessage("Players only.");
+                      return true;
+                  }
+
+                  UUID uid = p.getUniqueId();
+                  if (args.length >= 1) {
+                      String sub = args[0].toLowerCase(Locale.ROOT);
+                      if (sub.equals("status")) {
+                          p.sendMessage(Component.text("✦ Duels Status: ", DARK_PINK, TextDecoration.BOLD)
+                                  .append(Component.text(queue.size() + " in queue", NamedTextColor.AQUA))
+                                  .append(Component.text(" • ", NamedTextColor.DARK_GRAY))
+                                  .append(Component.text(activeMatches.size() + " active stadium(s)", NamedTextColor.GOLD)));
+                          return true;
+                      }
+                      if (sub.equals("leave")) {
+                          if (queue.remove(uid)) {
+                              p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 0.9f);
+                              p.sendMessage(Component.text("✦ You left the /duel queue.", NamedTextColor.YELLOW));
+                              return true;
+                          }
+                          DuelMatch m = activeDuelsByPlayer.get(uid);
+                          if (m != null && m.state == DuelState.LOOTING && uid.equals(m.winner)) {
+                              p.sendMessage(Component.text("✦ Finishing early — teleporting you to a random location...", NamedTextColor.GREEN));
+                              finishLootPhaseAndRtp(m);
+                              return true;
+                          }
+                          if (m != null) {
+                              p.sendMessage(Component.text("You cannot leave a duel while fighting! Defeat your opponent first.", NamedTextColor.RED));
+                              return true;
+                          }
+                          p.sendMessage(Component.text("You are not in the /duel queue.", NamedTextColor.GRAY));
+                          return true;
+                      }
+                  }
+
+                  DuelMatch existing = activeDuelsByPlayer.get(uid);
+                  if (existing != null) {
+                      if (existing.state == DuelState.LOOTING && uid.equals(existing.winner)) {
+                          p.sendMessage(Component.text("You have " + existing.timerSeconds + "s left to loot & /sell! Type /duel leave to RTP out now.", NamedTextColor.GOLD));
+                      } else {
+                          p.sendMessage(Component.text("You are already in an active duel!", NamedTextColor.RED));
+                      }
+                      return true;
+                  }
+
+                  if (queue.remove(uid)) {
+                      p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.7f, 0.9f);
+                      p.sendMessage(Component.text("✦ Left the /duel queue.", NamedTextColor.YELLOW));
+                      return true;
+                  }
+
+                  if (isInCombat(p)) {
+                      p.playSound(p.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 1.0f);
+                      p.sendMessage(Component.text("You cannot join /duel while in combat!", NamedTextColor.RED));
+                      return true;
+                  }
+
+                  queue.add(uid);
+                  p.playSound(p.getLocation(), Sound.BLOCK_NOTE_BLOCK_PLING, 0.8f, 1.4f);
+                  p.sendMessage(Component.text("✦ ", DARK_PINK, TextDecoration.BOLD)
+                          .append(Component.text("Joined the ", NamedTextColor.LIGHT_PURPLE))
+                          .append(Component.text("/duel", NamedTextColor.GOLD, TextDecoration.BOLD))
+                          .append(Component.text(" queue! Waiting for an opponent... (Type /duel again to leave)", NamedTextColor.LIGHT_PURPLE)));
+
+                  tryMatchmake();
+                  return true;
+              }
+
+              @Override
+              public @Nullable List<String> onTabComplete(@NotNull CommandSender sender, @NotNull Command command, @NotNull String alias, @NotNull String[] args) {
+                  if (args.length == 1) {
+                      String pref = args[0].toLowerCase(Locale.ROOT);
+                      List<String> out = new ArrayList<>();
+                      for (String opt : List.of("leave", "status")) {
+                          if (opt.startsWith(pref)) out.add(opt);
+                      }
+                      return out;
+                  }
+                  return Collections.emptyList();
+              }
+
+              // ==================== MATCHMAKING & LIFECYCLE ====================
+
+              private void tryMatchmake() {
+                  // Prune offline or combat-tagged queued players
+                  queue.removeIf(uid -> {
+                      Player p = Bukkit.getPlayer(uid);
+                      return p == null || !p.isOnline() || p.isDead() || activeDuelsByPlayer.containsKey(uid) || isInCombat(p);
+                  });
+
+                  while (queue.size() >= 2) {
+                      Iterator<UUID> it = queue.iterator();
+                      UUID id1 = it.next();
+                      it.remove();
+                      UUID id2 = it.next();
+                      it.remove();
+
+                      Player p1 = Bukkit.getPlayer(id1);
+                      Player p2 = Bukkit.getPlayer(id2);
+                      if (p1 == null || p2 == null) continue;
+
+                      startDuel(p1, p2);
+                  }
+              }
+
+              private int allocateArenaSlot() {
+                  int idx = 1;
+                  while (usedSlots.contains(idx)) idx++;
+                  usedSlots.add(idx);
+                  return idx;
+              }
+
+              private void startDuel(Player p1, Player p2) {
+                  if (duelWorld == null) duelWorld = createOrLoadVoidWorld();
+                  if (duelWorld == null) {
+                      p1.sendMessage(Component.text("Duel arena world failed to load!", NamedTextColor.RED));
+                      p2.sendMessage(Component.text("Duel arena world failed to load!", NamedTextColor.RED));
+                      return;
+                  }
+
+                  int slot = allocateArenaSlot();
+                  StadiumTheme[] themes = StadiumTheme.values();
+                  StadiumTheme theme = themes[ThreadLocalRandom.current().nextInt(themes.length)];
+                  DuelMatch match = new DuelMatch(slot, theme, p1.getUniqueId(), p2.getUniqueId());
+
+                  activeMatches.add(match);
+                  activeDuelsByPlayer.put(p1.getUniqueId(), match);
+                  activeDuelsByPlayer.put(p2.getUniqueId(), match);
+
+                  buildStadium(match);
+
+                  Location spawn1 = new Location(duelWorld, match.centerX - 11.5, ARENA_BASE_Y + 1.0, match.centerZ + 0.5, -90f, 0f);
+                  Location spawn2 = new Location(duelWorld, match.centerX + 12.5, ARENA_BASE_Y + 1.0, match.centerZ + 0.5, 90f, 0f);
+
+                  safePluginTeleport(p1, spawn1);
+                  safePluginTeleport(p2, spawn2);
+
+                  Component startBanner = Component.text("⚔ ", DARK_PINK, TextDecoration.BOLD)
+                          .append(Component.text("DUEL MATCH FOUND! ", NamedTextColor.GOLD, TextDecoration.BOLD))
+                          .append(Component.text("Stadium: ", NamedTextColor.GRAY))
+                          .append(Component.text(theme.displayName, theme.color, TextDecoration.BOLD));
+
+                  for (Player pl : List.of(p1, p2)) {
+                      Player opp = pl.equals(p1) ? p2 : p1;
+                      pl.sendMessage(Component.empty());
+                      pl.sendMessage(startBanner);
+                      pl.sendMessage(Component.text("Opponent: ", NamedTextColor.GRAY)
+                              .append(Component.text(opp.getName(), NamedTextColor.WHITE, TextDecoration.BOLD))
+                              .append(Component.text(" • Teleports locked until victory!", NamedTextColor.RED)));
+                      pl.sendMessage(Component.empty());
+                      pl.playSound(pl.getLocation(), Sound.ENTITY_ENDER_DRAGON_GROWL, 0.45f, 1.3f);
+                  }
+              }
+
+              private void safePluginTeleport(Player p, Location loc) {
+                  allowedPluginTeleports.add(p.getUniqueId());
+                  try {
+                      p.teleport(loc);
+                  } finally {
+                      allowedPluginTeleports.remove(p.getUniqueId());
+                  }
+              }
+
+              private void tickMatches() {
+                  for (DuelMatch match : new ArrayList<>(activeMatches)) {
+                      if (match.state == DuelState.COUNTDOWN) {
+                          Player p1 = Bukkit.getPlayer(match.p1);
+                          Player p2 = Bukkit.getPlayer(match.p2);
+                          if (p1 == null || !p1.isOnline()) { declareWinner(match, match.p2); continue; }
+                          if (p2 == null || !p2.isOnline()) { declareWinner(match, match.p1); continue; }
+
+                          if (match.timerSeconds > 0) {
+                              Title t = Title.title(
+                                      Component.text(String.valueOf(match.timerSeconds), NamedTextColor.GOLD, TextDecoration.BOLD),
+                                      Component.text(match.theme.displayName, match.theme.color),
+                                      Title.Times.times(Duration.ZERO, Duration.ofMillis(1100), Duration.ZERO)
+                              );
+                              for (Player pl : List.of(p1, p2)) {
+                                  pl.showTitle(t);
+                                  pl.playSound(pl.getLocation(), Sound.BLOCK_NOTE_BLOCK_HAT, 0.9f, 1.2f);
+                              }
+                              match.timerSeconds--;
+                          } else {
+                              match.state = DuelState.FIGHTING;
+                              Title fightTitle = Title.title(
+                                      Component.text("⚔ FIGHT! ⚔", NamedTextColor.RED, TextDecoration.BOLD),
+                                      Component.text("Winner gets 60s to loot & /sell!", NamedTextColor.GRAY),
+                                      Title.Times.times(Duration.ZERO, Duration.ofMillis(1500), Duration.ofMillis(400))
+                              );
+                              for (Player pl : List.of(p1, p2)) {
+                                  pl.showTitle(fightTitle);
+                                  pl.playSound(pl.getLocation(), Sound.ENTITY_WITHER_SPAWN, 0.55f, 1.4f);
+                              }
+                          }
+                      } else if (match.state == DuelState.LOOTING) {
+                          Player winner = Bukkit.getPlayer(match.winner);
+                          if (winner == null || !winner.isOnline()) {
+                              cleanupMatch(match);
+                              continue;
+                          }
+                          if (match.timerSeconds <= 0) {
+                              finishLootPhaseAndRtp(match);
+                          } else {
+                              winner.sendActionBar(Component.text("✦ Victory! ", NamedTextColor.GREEN, TextDecoration.BOLD)
+                                      .append(Component.text("Loot & /sell • Auto-RTP in ", NamedTextColor.GRAY).decoration(TextDecoration.BOLD, false))
+                                      .append(Component.text(match.timerSeconds + "s", NamedTextColor.GOLD, TextDecoration.BOLD))
+                                      .append(Component.text(" (/duel leave)", PURPLE).decoration(TextDecoration.BOLD, false)));
+                              if (match.timerSeconds <= 5) {
+                                  winner.playSound(winner.getLocation(), Sound.BLOCK_NOTE_BLOCK_PLING, 0.7f, 1.5f);
+                              }
+                              match.timerSeconds--;
+                          }
+                      }
+                  }
+              }
+
+              private void declareWinner(DuelMatch match, UUID winnerId) {
+                  if (match.state == DuelState.LOOTING || match.state == DuelState.FINISHED) return;
+                  match.state = DuelState.LOOTING;
+                  match.winner = winnerId;
+                  match.timerSeconds = LOOT_PHASE_SECONDS;
+
+                  UUID loserId = match.getOpponent(winnerId);
+                  if (loserId != null) {
+                      activeDuelsByPlayer.remove(loserId);
+                  }
+
+                  Player winner = Bukkit.getPlayer(winnerId);
+                  if (winner != null && winner.isOnline()) {
+                      winner.playSound(winner.getLocation(), Sound.UI_TOAST_CHALLENGE_COMPLETE, 0.9f, 1.2f);
+                      winner.showTitle(Title.title(
+                              Component.text("✦ VICTORY! ✦", NamedTextColor.GOLD, TextDecoration.BOLD),
+                              Component.text("60 seconds to claim loot & /sell!", NamedTextColor.GREEN),
+                              Title.Times.times(Duration.ofMillis(200), Duration.ofSeconds(2), Duration.ofMillis(500))
+                      ));
+                      winner.sendMessage(Component.text("✦ You won the duel! ", NamedTextColor.GREEN, TextDecoration.BOLD)
+                              .append(Component.text("You have ", NamedTextColor.GRAY).decoration(TextDecoration.BOLD, false))
+                              .append(Component.text("60 seconds", NamedTextColor.GOLD, TextDecoration.BOLD))
+                              .append(Component.text(" to grab the loot and /sell before you are randomly RTP'd. (Type /duel leave to RTP early)", NamedTextColor.GRAY).decoration(TextDecoration.BOLD, false)));
+                  } else {
+                      cleanupMatch(match);
+                  }
+              }
+
+              private void finishLootPhaseAndRtp(DuelMatch match) {
+                  if (match.rtpInProgress || match.state == DuelState.FINISHED) return;
+                  match.rtpInProgress = true;
+                  match.state = DuelState.FINISHED;
+
+                  Player winner = Bukkit.getPlayer(match.winner);
+                  if (winner == null || !winner.isOnline()) {
+                      cleanupMatch(match);
+                      return;
+                  }
+
+                  rtpPlayerToOverworldAsync(winner, 12, () -> cleanupMatch(match));
+              }
+
+              private void cleanupMatch(DuelMatch match) {
+                  match.state = DuelState.FINISHED;
+                  activeDuelsByPlayer.remove(match.p1);
+                  activeDuelsByPlayer.remove(match.p2);
+                  activeMatches.remove(match);
+                  clearStadium(match);
+                  usedSlots.remove(match.slotIndex);
+              }
+
+              // ==================== ASYNC 25K x 25K RANDOM RTP ====================
+
+              private void rtpPlayerToOverworldAsync(Player player, int attemptsLeft, Runnable onDone) {
+                  World overworld = getOverworld();
+                  if (overworld == null) {
+                      if (onDone != null) onDone.run();
+                      return;
+                  }
+                  if (attemptsLeft <= 0) {
+                      if (player.isOnline()) {
+                          safePluginTeleport(player, overworld.getSpawnLocation());
+                          player.sendMessage(Component.text("✦ Duel arena vanished! Teleported safely to spawn.", NamedTextColor.GREEN));
+                      }
+                      if (onDone != null) onDone.run();
+                      return;
+                  }
+
+                  ThreadLocalRandom rng = ThreadLocalRandom.current();
+                  int rx = rng.nextInt(-RTP_HALF_BORDER, RTP_HALF_BORDER + 1);
+                  int rz = rng.nextInt(-RTP_HALF_BORDER, RTP_HALF_BORDER + 1);
+
+                  overworld.getChunkAtAsync(rx >> 4, rz >> 4, true).thenAccept(chunk -> {
+                      Bukkit.getScheduler().runTask(this, () -> {
+                          if (!player.isOnline()) {
+                              if (onDone != null) onDone.run();
+                              return;
+                          }
+                          int y = overworld.getHighestBlockYAt(rx, rz);
+                          Block ground = overworld.getBlockAt(rx, y, rz);
+                          Material gm = ground.getType();
+                          if (gm.isAir() || gm == Material.WATER || gm == Material.LAVA || gm == Material.MAGMA_BLOCK
+                                  || gm == Material.CACTUS || gm == Material.POWDER_SNOW || y < 55) {
+                              rtpPlayerToOverworldAsync(player, attemptsLeft - 1, onDone);
+                              return;
+                          }
+                          Location dest = new Location(overworld, rx + 0.5, y + 1.0, rz + 0.5);
+                          safePluginTeleport(player, dest);
+                          player.playSound(dest, Sound.ENTITY_ENDERMAN_TELEPORT, 0.9f, 1.1f);
+                          player.sendMessage(Component.text("✦ ", DARK_PINK, TextDecoration.BOLD)
+                                  .append(Component.text("The stadium vanished! You were randomly RTP'd to ", NamedTextColor.GREEN))
+                                  .append(Component.text(rx + ", " + (y + 1) + ", " + rz, NamedTextColor.GOLD, TextDecoration.BOLD))
+                                  .append(Component.text(".", NamedTextColor.GREEN)));
+                          if (onDone != null) onDone.run();
+                      });
+                  });
+              }
+
+              // ==================== 5 PROCEDURAL STADIUM BUILDERS & CLEANUP ====================
+
+              private void buildStadium(DuelMatch match) {
+                  World w = duelWorld;
+                  int cx = match.centerX;
+                  int cz = match.centerZ;
+                  int r = ARENA_RADIUS;
+                  int h = ARENA_HEIGHT;
+                  StadiumTheme t = match.theme;
+
+                  // 1. Floor (Y = ARENA_BASE_Y) + bedrock safety base (Y = ARENA_BASE_Y - 1)
+                  for (int dx = -r; dx <= r; dx++) {
+                      for (int dz = -r; dz <= r; dz++) {
+                          w.getBlockAt(cx + dx, ARENA_BASE_Y - 1, cz + dz).setType(Material.BEDROCK, false);
+                          boolean border = Math.abs(dx) == r || Math.abs(dz) == r;
+                          boolean checker = ((dx + dz) & 1) == 0;
+                          boolean centerRing = (dx * dx + dz * dz) <= 16;
+                          Material floorMat;
+                          if (border) floorMat = t.pillar;
+                          else if (centerRing) floorMat = t.accent;
+                          else floorMat = checker ? t.floorA : t.floorB;
+                          w.getBlockAt(cx + dx, ARENA_BASE_Y, cz + dz).setType(floorMat, false);
+                      }
+                  }
+
+                  // 2. Perimeter stadium walls (5 blocks high decorative + barrier enclosure up to ceiling)
+                  for (int dx = -r; dx <= r; dx++) {
+                      for (int dz = -r; dz <= r; dz++) {
+                          boolean isEdge = Math.abs(dx) == r || Math.abs(dz) == r;
+                          if (!isEdge) {
+                              // Clear interior air & set barrier ceiling
+                              for (int dy = 1; dy < h; dy++) {
+                                  w.getBlockAt(cx + dx, ARENA_BASE_Y + dy, cz + dz).setType(Material.AIR, false);
+                              }
+                              w.getBlockAt(cx + dx, ARENA_BASE_Y + h, cz + dz).setType(Material.BARRIER, false);
+                              continue;
+                          }
+
+                          boolean isCorner = Math.abs(dx) == r && Math.abs(dz) == r;
+                          boolean isPillar = isCorner || (Math.abs(dx) % 6 == 0 && Math.abs(dz) == r) || (Math.abs(dz) % 6 == 0 && Math.abs(dx) == r);
+                          for (int dy = 1; dy <= h; dy++) {
+                              Material wallMat;
+                              if (dy <= 5) {
+                                  if (isPillar) wallMat = t.pillar;
+                                  else if (dy == 3) wallMat = t.wallTrim;
+                                  else if (dy == 5) wallMat = t.accent;
+                                  else wallMat = t.floorB;
+                              } else if (dy == 6 && isPillar) {
+                                  wallMat = t.light;
+                              } else {
+                                  wallMat = Material.BARRIER;
+                              }
+                              w.getBlockAt(cx + dx, ARENA_BASE_Y + dy, cz + dz).setType(wallMat, false);
+                          }
+                      }
+                  }
+
+                  // 3. Theme-specific interior PvP cover pillars (symmetrical, plenty of open Crystal/Sword PvP space)
+                  int[][] coverCoords = { {-7, -7}, {7, -7}, {-7, 7}, {7, 7} };
+                  for (int[] c : coverCoords) {
+                      int px = cx + c[0];
+                      int pz = cz + c[1];
+                      for (int dy = 1; dy <= 4; dy++) {
+                          w.getBlockAt(px, ARENA_BASE_Y + dy, pz).setType(dy == 4 ? t.light : t.pillar, false);
+                      }
+                  }
+              }
+
+              private void clearStadium(DuelMatch match) {
+                  if (duelWorld == null) return;
+                  World w = duelWorld;
+                  int cx = match.centerX;
+                  int cz = match.centerZ;
+                  int r = ARENA_RADIUS + 1;
+
+                  // Remove all dropped items, end crystals, arrows, etc. inside the stadium
+                  Location centerLoc = new Location(w, cx, ARENA_BASE_Y + 5, cz);
+                  for (Entity ent : w.getNearbyEntities(centerLoc, r + 4, ARENA_HEIGHT + 6, r + 4)) {
+                      if (!(ent instanceof Player)) {
+                          ent.remove();
+                      }
+                  }
+
+                  // Wipe every block in the stadium bounding box back to AIR
+                  for (int dx = -r; dx <= r; dx++) {
+                      for (int dz = -r; dz <= r; dz++) {
+                          for (int dy = -1; dy <= ARENA_HEIGHT + 1; dy++) {
+                              Block b = w.getBlockAt(cx + dx, ARENA_BASE_Y + dy, cz + dz);
+                              if (!b.getType().isAir()) {
+                                  b.setType(Material.AIR, false);
+                              }
+                          }
+                      }
+                  }
+              }
+
+              // ==================== DUEL PROTECTION & EVENTS ====================
+
+              @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+              public void onMoveDuringCountdown(PlayerMoveEvent event) {
+                  DuelMatch match = activeDuelsByPlayer.get(event.getPlayer().getUniqueId());
+                  if (match == null || match.state != DuelState.COUNTDOWN) return;
+                  if (event.getFrom().getX() != event.getTo().getX() || event.getFrom().getZ() != event.getTo().getZ()) {
+                      Location stay = event.getFrom().clone();
+                      stay.setYaw(event.getTo().getYaw());
+                      stay.setPitch(event.getTo().getPitch());
+                      event.setTo(stay);
+                  }
+              }
+
+              @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+              public void onDamageDuringCountdown(EntityDamageEvent event) {
+                  if (!(event.getEntity() instanceof Player p)) return;
+                  DuelMatch match = activeDuelsByPlayer.get(p.getUniqueId());
+                  if (match != null && match.state == DuelState.COUNTDOWN) {
+                      event.setCancelled(true);
+                  }
+              }
+
+              @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+              public void onDuelCommand(PlayerCommandPreprocessEvent event) {
+                  Player p = event.getPlayer();
+                  DuelMatch match = activeDuelsByPlayer.get(p.getUniqueId());
+                  if (match == null) return;
+
+                  String raw = event.getMessage().trim();
+                  if (!raw.startsWith("/")) return;
+                  String cmd = raw.substring(1).split("\\s+")[0].toLowerCase(Locale.ROOT);
+                  int colon = cmd.indexOf(':');
+                  if (colon >= 0) cmd = cmd.substring(colon + 1);
+
+                  if (BLOCKED_TELEPORT_COMMANDS.contains(cmd)) {
+                      event.setCancelled(true);
+                      p.playSound(p.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 1.0f);
+                      if (match.state == DuelState.LOOTING) {
+                          p.sendMessage(Component.text("Teleports are locked during the loot phase! Use /sell or /duel leave to RTP out now.", NamedTextColor.RED));
+                      } else {
+                          p.sendMessage(Component.text("You cannot use /" + cmd + " during a /duel!", NamedTextColor.RED));
+                      }
+                  }
+              }
+
+              @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+              public void onDuelTeleport(PlayerTeleportEvent event) {
+                  Player p = event.getPlayer();
+                  if (allowedPluginTeleports.contains(p.getUniqueId())) return;
+                  DuelMatch match = activeDuelsByPlayer.get(p.getUniqueId());
+                  if (match == null) return;
+
+                  PlayerTeleportEvent.TeleportCause cause = event.getCause();
+                  if (cause == PlayerTeleportEvent.TeleportCause.PLUGIN || cause == PlayerTeleportEvent.TeleportCause.COMMAND) {
+                      event.setCancelled(true);
+                      p.playSound(p.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 1.0f);
+                      p.sendMessage(Component.text("Teleports are blocked during a /duel!", NamedTextColor.RED));
+                  }
+              }
+
+              @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+              public void onArenaBreak(BlockBreakEvent event) {
+                  Player p = event.getPlayer();
+                  DuelMatch match = activeDuelsByPlayer.get(p.getUniqueId());
+                  if (match == null) return;
+                  if (match.state == DuelState.COUNTDOWN || !match.isEditableInterior(event.getBlock().getLocation())) {
+                      event.setCancelled(true);
+                  }
+              }
+
+              @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+              public void onArenaPlace(BlockPlaceEvent event) {
+                  Player p = event.getPlayer();
+                  DuelMatch match = activeDuelsByPlayer.get(p.getUniqueId());
+                  if (match == null) return;
+                  if (match.state == DuelState.COUNTDOWN || !match.isEditableInterior(event.getBlock().getLocation())) {
+                      event.setCancelled(true);
+                  }
+              }
+
+              @EventHandler(priority = EventPriority.HIGHEST)
+              public void onDuelDeath(PlayerDeathEvent event) {
+                  Player dead = event.getEntity();
+                  DuelMatch match = activeDuelsByPlayer.get(dead.getUniqueId());
+                  if (match == null) return;
+
+                  if (match.state == DuelState.COUNTDOWN || match.state == DuelState.FIGHTING) {
+                      UUID winnerId = match.getOpponent(dead.getUniqueId());
+                      if (winnerId != null) {
+                          declareWinner(match, winnerId);
+                      }
+                  } else if (match.state == DuelState.LOOTING && dead.getUniqueId().equals(match.winner)) {
+                      cleanupMatch(match);
+                  }
+              }
+
+              @EventHandler(priority = EventPriority.LOWEST)
+              public void onDuelQuit(PlayerQuitEvent event) {
+                  Player p = event.getPlayer();
+                  UUID uid = p.getUniqueId();
+                  queue.remove(uid);
+
+                  DuelMatch match = activeDuelsByPlayer.get(uid);
+                  if (match == null) return;
+
+                  if (match.state == DuelState.COUNTDOWN || match.state == DuelState.FIGHTING) {
+                      // Kill combat-logger so their loot drops for the winner
+                      p.setHealth(0.0);
+                      UUID winnerId = match.getOpponent(uid);
+                      if (winnerId != null) {
+                          declareWinner(match, winnerId);
+                      }
+                  } else if (match.state == DuelState.LOOTING && uid.equals(match.winner)) {
+                      cleanupMatch(match);
+                  }
+              }
+
+              private static final class VoidChunkGenerator extends ChunkGenerator {
+                  @Override
+                  public boolean shouldGenerateNoise() { return false; }
+                  @Override
+                  public boolean shouldGenerateSurface() { return false; }
+                  @Override
+                  public boolean shouldGenerateCaves() { return false; }
+                  @Override
+                  public boolean shouldGenerateDecorations() { return false; }
+                  @Override
+                  public boolean shouldGenerateMobs() { return false; }
+                  @Override
+                  public boolean shouldGenerateStructures() { return false; }
+              }
+          }
+          EOF
+
+      - name: Compile JAR
+        run: mvn -B package
+
+      - name: Upload Plugin JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: StrudsDuels-1.0.0
+          path: target/StrudsDuels-1.0.0.jar
+          if-no-files-found: error
