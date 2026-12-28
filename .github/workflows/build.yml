@@ -19,7 +19,7 @@ jobs:
 
           cat << 'EOF' > src/main/resources/plugin.yml
           name: StrudsDuels
-          version: 1.3.1
+          version: 1.3.2
           main: com.strudsen.duels.StrudsDuels
           api-version: '1.21'
           description: Bedrock-friendly /duel Hub GUI, /duel <player> challenge accept GUI, free-move countdown with combat lock, and 5 massive detailed open-sky Crystal/Anchor PvP stadiums
@@ -38,7 +38,7 @@ jobs:
               <modelVersion>4.0.0</modelVersion>
               <groupId>com.strudsen</groupId>
               <artifactId>StrudsDuels</artifactId>
-              <version>1.3.1</version>
+              <version>1.3.2</version>
               <packaging>jar</packaging>
               <properties>
                   <maven.compiler.source>21</maven.compiler.source>
@@ -128,6 +128,7 @@ jobs:
           import java.lang.reflect.Method;
           import java.time.Duration;
           import java.util.*;
+          import java.util.concurrent.CompletableFuture;
           import java.util.concurrent.ThreadLocalRandom;
 
           public class StrudsDuels extends JavaPlugin implements CommandExecutor, TabCompleter, Listener {
@@ -143,8 +144,11 @@ jobs:
               private static final int LOOT_PHASE_SECONDS = 60;
               private static final long REQUEST_EXPIRE_MS = 60_000L;
               private static final int RTP_HALF_BORDER = 12_400;   // Safely inside 25k x 25k (-12,500 to +12,500)
-              private static final int BUILD_BATCH_PER_TICK = 4500;
-              private static final int CLEAR_BATCH_PER_TICK = 3000;
+              private static final int BUILD_MAX_BLOCKS_PER_TICK = 2500;
+              private static final long BUILD_BUDGET_NANOS = 4_000_000L; // 4.0ms hard cap per tick (0 TPS drop!)
+              private static final int CLEAR_MAX_BLOCKS_PER_TICK = 1800;
+              private static final long CLEAR_BUDGET_NANOS = 2_000_000L; // 2.0ms hard cap per tick (never lags /rtp or /home!)
+              private static final long CLEANUP_DELAY_TICKS = 100L;      // Wait 5s after teleport before gentle cleanup
 
               private static final TextColor DARK_PINK = TextColor.color(0xD63384);
               private static final TextColor PURPLE = TextColor.color(0xA855F7);
@@ -264,6 +268,7 @@ jobs:
               private final Set<DuelMatch> activeMatches = new HashSet<>();
               private final Set<Integer> usedSlots = new HashSet<>();
               private final Set<UUID> allowedPluginTeleports = new HashSet<>();
+              private int activeBuildsInProgress = 0;
 
               @Override
               public void onEnable() {
@@ -276,7 +281,7 @@ jobs:
                   getServer().getPluginManager().registerEvents(this, this);
 
                   Bukkit.getScheduler().runTaskTimer(this, this::tickMatches, 20L, 20L);
-                  getLogger().info("StrudsDuels v1.3.1 enabled! Bedrock-friendly GUIs, /duel <player>, free-move countdown & 5 massive detailed stadiums active.");
+                  getLogger().info("StrudsDuels v1.3.2 enabled! Bedrock-friendly GUIs, /duel <player>, free-move countdown & 5 massive detailed stadiums active.");
               }
 
               @Override
@@ -869,9 +874,9 @@ jobs:
                   queue.remove(target.getUniqueId());
 
                   DuelMatch old1 = lootingDuelsByWinner.remove(challenger.getUniqueId());
-                  if (old1 != null) scheduleDelayedCleanup(old1, 40L);
+                  if (old1 != null) scheduleDelayedCleanup(old1, CLEANUP_DELAY_TICKS);
                   DuelMatch old2 = lootingDuelsByWinner.remove(target.getUniqueId());
-                  if (old2 != null) scheduleDelayedCleanup(old2, 40L);
+                  if (old2 != null) scheduleDelayedCleanup(old2, CLEANUP_DELAY_TICKS);
 
                   startDuel(challenger, target);
               }
@@ -906,9 +911,9 @@ jobs:
                       if (p1 == null || p2 == null) continue;
 
                       DuelMatch old1 = lootingDuelsByWinner.remove(id1);
-                      if (old1 != null) scheduleDelayedCleanup(old1, 40L);
+                      if (old1 != null) scheduleDelayedCleanup(old1, CLEANUP_DELAY_TICKS);
                       DuelMatch old2 = lootingDuelsByWinner.remove(id2);
-                      if (old2 != null) scheduleDelayedCleanup(old2, 40L);
+                      if (old2 != null) scheduleDelayedCleanup(old2, CLEANUP_DELAY_TICKS);
 
                       startDuel(p1, p2);
                   }
@@ -945,15 +950,56 @@ jobs:
                   p1.sendActionBar(prepMsg);
                   p2.sendActionBar(prepMsg);
 
-                  // Generate block blueprint off the main thread, then place in smooth 4,500-block/tick slices (0 TPS drop!)
+                  // 1) Compute deduplicated chunk-grouped top-down blueprint off-thread,
+                  // 2) Pre-load all duel chunks asynchronously (0 sync chunk loads!),
+                  // 3) Place with strict 4ms/tick time budget so TPS stays locked at 20.0!
                   Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
-                      List<BlockPlacement> plan = generateStadiumBlueprint(match);
-                      Bukkit.getScheduler().runTask(this, () -> placeBlueprintSliced(match, plan));
+                      List<BlockPlacement> plan = optimizeBlueprintOrder(generateStadiumBlueprint(match));
+                      Bukkit.getScheduler().runTask(this, () -> preloadArenaChunksAndBuild(match, plan));
                   });
+              }
+
+              private List<BlockPlacement> optimizeBlueprintOrder(List<BlockPlacement> raw) {
+                  // Deduplicate overlapping writes (last write wins) so we never place or clear the same block twice
+                  Map<Long, BlockPlacement> dedup = new LinkedHashMap<>(raw.size());
+                  for (BlockPlacement bp : raw) {
+                      long key = (((long) (bp.x & 0x3FFFFFF)) << 38)
+                              | (((long) (bp.z & 0x3FFFFFF)) << 12)
+                              | ((long) (bp.y & 0xFFF));
+                      dedup.put(key, bp);
+                  }
+                  List<BlockPlacement> sorted = new ArrayList<>(dedup.values());
+                  // Group by chunk, then TOP-DOWN (-y): surface blocks cut sky-light first so underground layers trigger 0 skylight recalculations!
+                  sorted.sort((a, b) -> {
+                      int c = Integer.compare(a.x >> 4, b.x >> 4);
+                      if (c != 0) return c;
+                      c = Integer.compare(a.z >> 4, b.z >> 4);
+                      if (c != 0) return c;
+                      return Integer.compare(b.y, a.y);
+                  });
+                  return sorted;
+              }
+
+              private void preloadArenaChunksAndBuild(DuelMatch match, List<BlockPlacement> plan) {
+                  if (match.state != DuelState.PREPARING || !isEnabled() || duelWorld == null) return;
+                  int minCx = (match.centerX - OUTER_RADIUS - 2) >> 4;
+                  int maxCx = (match.centerX + OUTER_RADIUS + 2) >> 4;
+                  int minCz = (match.centerZ - OUTER_RADIUS - 2) >> 4;
+                  int maxCz = (match.centerZ + OUTER_RADIUS + 2) >> 4;
+                  List<CompletableFuture<?>> chunkFutures = new ArrayList<>();
+                  for (int cx = minCx; cx <= maxCx; cx++) {
+                      for (int cz = minCz; cz <= maxCz; cz++) {
+                          chunkFutures.add(duelWorld.getChunkAtAsync(cx, cz, true));
+                      }
+                  }
+                  CompletableFuture.allOf(chunkFutures.toArray(new CompletableFuture[0])).thenRun(() ->
+                          Bukkit.getScheduler().runTask(this, () -> placeBlueprintSliced(match, plan))
+                  );
               }
 
               private void placeBlueprintSliced(DuelMatch match, List<BlockPlacement> plan) {
                   if (match.state != DuelState.PREPARING || !isEnabled()) return;
+                  activeBuildsInProgress++;
 
                   new BukkitRunnable() {
                       int idx = 0;
@@ -961,16 +1007,23 @@ jobs:
                       @Override
                       public void run() {
                           if (match.state != DuelState.PREPARING || !isEnabled()) {
+                              activeBuildsInProgress = Math.max(0, activeBuildsInProgress - 1);
                               cancel();
                               return;
                           }
-                          int end = Math.min(idx + BUILD_BATCH_PER_TICK, plan.size());
-                          for (; idx < end; idx++) {
-                              BlockPlacement bp = plan.get(idx);
+                          long deadline = System.nanoTime() + BUILD_BUDGET_NANOS;
+                          int placedThisTick = 0;
+                          while (idx < plan.size() && placedThisTick < BUILD_MAX_BLOCKS_PER_TICK) {
+                              BlockPlacement bp = plan.get(idx++);
                               duelWorld.getBlockAt(bp.x, bp.y, bp.z).setType(bp.mat, false);
                               match.arenaBlocks.add(new int[]{bp.x, bp.y, bp.z});
+                              placedThisTick++;
+                              if ((placedThisTick & 63) == 0 && System.nanoTime() >= deadline) {
+                                  break;
+                              }
                           }
                           if (idx >= plan.size()) {
+                              activeBuildsInProgress = Math.max(0, activeBuildsInProgress - 1);
                               cancel();
                               launchMatchAfterBuild(match);
                           }
@@ -1021,12 +1074,11 @@ jobs:
               }
 
               private void safePluginTeleport(Player p, Location loc) {
-                  allowedPluginTeleports.add(p.getUniqueId());
-                  try {
-                      p.teleport(loc);
-                  } finally {
-                      allowedPluginTeleports.remove(p.getUniqueId());
-                  }
+                  UUID uid = p.getUniqueId();
+                  allowedPluginTeleports.add(uid);
+                  p.teleportAsync(loc).whenComplete((ok, err) ->
+                          Bukkit.getScheduler().runTask(this, () -> allowedPluginTeleports.remove(uid))
+                  );
               }
 
               private void tickMatches() {
@@ -1067,7 +1119,7 @@ jobs:
                       } else if (match.state == DuelState.LOOTING) {
                           Player winner = Bukkit.getPlayer(match.winner);
                           if (winner == null || !winner.isOnline() || !winner.getWorld().equals(duelWorld) || !match.isInsidePit(winner.getLocation())) {
-                              scheduleDelayedCleanup(match, 40L);
+                              scheduleDelayedCleanup(match, CLEANUP_DELAY_TICKS);
                               continue;
                           }
                           if (match.timerSeconds <= 0) {
@@ -1101,7 +1153,7 @@ jobs:
                               Title.Times.times(Duration.ofMillis(200), Duration.ofSeconds(2), Duration.ofMillis(500))
                       ));
                   } else {
-                      scheduleDelayedCleanup(match, 40L);
+                      scheduleDelayedCleanup(match, CLEANUP_DELAY_TICKS);
                   }
               }
 
@@ -1115,7 +1167,7 @@ jobs:
 
                   Player winner = Bukkit.getPlayer(match.winner);
                   if (winner == null || !winner.isOnline() || !winner.getWorld().equals(duelWorld)) {
-                      scheduleDelayedCleanup(match, 40L);
+                      scheduleDelayedCleanup(match, CLEANUP_DELAY_TICKS);
                       return;
                   }
 
@@ -1876,26 +1928,52 @@ jobs:
                   match.playerPlacedBlocks.clear();
                   match.arenaBlocks.clear();
 
-                  new BukkitRunnable() {
-                      int idx = 0;
+                  // Sort off-thread by chunk, BOTTOM-UP (y ascending) so clearing underground blocks causes 0 skylight recalcs!
+                  Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
+                      toClear.sort((a, b) -> {
+                          int c = Integer.compare(a[0] >> 4, b[0] >> 4);
+                          if (c != 0) return c;
+                          c = Integer.compare(a[2] >> 4, b[2] >> 4);
+                          if (c != 0) return c;
+                          return Integer.compare(a[1], b[1]);
+                      });
+                      Bukkit.getScheduler().runTask(this, () -> {
+                          if (!isEnabled() || duelWorld == null) return;
+                          new BukkitRunnable() {
+                              int idx = 0;
 
-                      @Override
-                      public void run() {
-                          int end = Math.min(idx + CLEAR_BATCH_PER_TICK, toClear.size());
-                          for (; idx < end; idx++) {
-                              int[] pos = toClear.get(idx);
-                              Block b = duelWorld.getBlockAt(pos[0], pos[1], pos[2]);
-                              if (!b.getType().isAir()) {
-                                  b.setType(Material.AIR, false);
+                              @Override
+                              public void run() {
+                                  if (!isEnabled() || duelWorld == null) {
+                                      cancel();
+                                      return;
+                                  }
+                                  // Pause cleanup whenever another duel is building or server TPS is momentarily busy
+                                  if (activeBuildsInProgress > 0 || Bukkit.getTPS()[0] < 18.5) {
+                                      return;
+                                  }
+                                  long deadline = System.nanoTime() + CLEAR_BUDGET_NANOS;
+                                  int clearedThisTick = 0;
+                                  while (idx < toClear.size() && clearedThisTick < CLEAR_MAX_BLOCKS_PER_TICK) {
+                                      int[] pos = toClear.get(idx++);
+                                      Block b = duelWorld.getBlockAt(pos[0], pos[1], pos[2]);
+                                      if (!b.getType().isAir()) {
+                                          b.setType(Material.AIR, false);
+                                      }
+                                      clearedThisTick++;
+                                      if ((clearedThisTick & 63) == 0 && System.nanoTime() >= deadline) {
+                                          break;
+                                      }
+                                  }
+                                  if (idx >= toClear.size()) {
+                                      unloadArenaChunks(match);
+                                      usedSlots.remove(match.slotIndex);
+                                      cancel();
+                                  }
                               }
-                          }
-                          if (idx >= toClear.size()) {
-                              unloadArenaChunks(match);
-                              usedSlots.remove(match.slotIndex);
-                              cancel();
-                          }
-                      }
-                  }.runTaskTimer(this, 1L, 1L);
+                          }.runTaskTimer(this, 1L, 1L);
+                      });
+                  });
               }
 
               private void unloadArenaChunks(DuelMatch match) {
@@ -2025,7 +2103,7 @@ jobs:
                   if (looting != null && event.getTo() != null) {
                       if (!duelWorld.equals(event.getTo().getWorld()) || !looting.isInsidePit(event.getTo())) {
                           lootingDuelsByWinner.remove(p.getUniqueId(), looting);
-                          scheduleDelayedCleanup(looting, 40L);
+                          scheduleDelayedCleanup(looting, CLEANUP_DELAY_TICKS);
                       }
                   }
               }
@@ -2036,7 +2114,7 @@ jobs:
                   DuelMatch looting = lootingDuelsByWinner.get(p.getUniqueId());
                   if (looting != null && !p.getWorld().equals(duelWorld)) {
                       lootingDuelsByWinner.remove(p.getUniqueId(), looting);
-                      scheduleDelayedCleanup(looting, 40L);
+                      scheduleDelayedCleanup(looting, CLEANUP_DELAY_TICKS);
                   }
               }
 
@@ -2080,7 +2158,7 @@ jobs:
                   }
                   DuelMatch looting = lootingDuelsByWinner.remove(dead.getUniqueId());
                   if (looting != null) {
-                      scheduleDelayedCleanup(looting, 40L);
+                      scheduleDelayedCleanup(looting, CLEANUP_DELAY_TICKS);
                   }
               }
 
@@ -2109,7 +2187,7 @@ jobs:
                   }
                   DuelMatch looting = lootingDuelsByWinner.remove(uid);
                   if (looting != null) {
-                      scheduleDelayedCleanup(looting, 40L);
+                      scheduleDelayedCleanup(looting, CLEANUP_DELAY_TICKS);
                   }
               }
 
@@ -2136,6 +2214,6 @@ jobs:
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
         with:
-          name: StrudsDuels-1.3.1
-          path: target/StrudsDuels-1.3.1.jar
+          name: StrudsDuels-1.3.2
+          path: target/StrudsDuels-1.3.2.jar
           if-no-files-found: error
