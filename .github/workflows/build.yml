@@ -19,7 +19,7 @@ jobs:
 
           cat << 'EOF' > src/main/resources/plugin.yml
           name: StrudsDuels
-          version: 1.3.0
+          version: 1.3.1
           main: com.strudsen.duels.StrudsDuels
           api-version: '1.21'
           description: Bedrock-friendly /duel Hub GUI, /duel <player> challenge accept GUI, free-move countdown with combat lock, and 5 massive detailed open-sky Crystal/Anchor PvP stadiums
@@ -38,7 +38,7 @@ jobs:
               <modelVersion>4.0.0</modelVersion>
               <groupId>com.strudsen</groupId>
               <artifactId>StrudsDuels</artifactId>
-              <version>1.3.0</version>
+              <version>1.3.1</version>
               <packaging>jar</packaging>
               <properties>
                   <maven.compiler.source>21</maven.compiler.source>
@@ -276,7 +276,7 @@ jobs:
                   getServer().getPluginManager().registerEvents(this, this);
 
                   Bukkit.getScheduler().runTaskTimer(this, this::tickMatches, 20L, 20L);
-                  getLogger().info("StrudsDuels v1.3.0 enabled! Bedrock-friendly GUIs, /duel <player>, free-move countdown & 5 massive detailed stadiums active.");
+                  getLogger().info("StrudsDuels v1.3.1 enabled! Bedrock-friendly GUIs, /duel <player>, free-move countdown & 5 massive detailed stadiums active.");
               }
 
               @Override
@@ -347,6 +347,18 @@ jobs:
                       } catch (Throwable ignored) {}
                   }
                   return false;
+              }
+
+              private boolean allowsDuelRequests(UUID sender, UUID target) {
+                  Plugin core = Bukkit.getPluginManager().getPlugin("StrudSMPCore");
+                  if (core != null && core.isEnabled()) {
+                      try {
+                          Method m = core.getClass().getMethod("canReceiveDuelRequest", UUID.class, UUID.class);
+                          Object res = m.invoke(core, sender, target);
+                          if (res instanceof Boolean b) return b;
+                      } catch (Throwable ignored) {}
+                  }
+                  return true;
               }
 
               private int getLiveDuelingPlayerCount() {
@@ -805,6 +817,11 @@ jobs:
                   }
                   if (isInCombat(target)) {
                       challenger.sendMessage(Component.text(target.getName() + " is currently in combat!", NamedTextColor.RED));
+                      return;
+                  }
+                  if (!allowsDuelRequests(challenger.getUniqueId(), target.getUniqueId())) {
+                      challenger.playSound(challenger.getLocation(), Sound.ENTITY_VILLAGER_NO, 0.8f, 1.0f);
+                      challenger.sendMessage(Component.text(target.getName() + " has duel requests disabled in /settings!", NamedTextColor.RED));
                       return;
                   }
 
@@ -2119,6 +2136,6 @@ jobs:
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
         with:
-          name: StrudsDuels-1.3.0
-          path: target/StrudsDuels-1.3.0.jar
+          name: StrudsDuels-1.3.1
+          path: target/StrudsDuels-1.3.1.jar
           if-no-files-found: error
