@@ -19,7 +19,7 @@ jobs:
 
           cat << 'EOF' > src/main/resources/plugin.yml
           name: StrudsDuels
-          version: 1.3.4
+          version: 1.3.5
           main: com.strudsen.duels.StrudsDuels
           api-version: '1.21'
           description: Bedrock-friendly /duel Hub GUI, /duel <player> challenge accept GUI, free-move countdown with combat lock, and 5 massive detailed open-sky Crystal/Anchor PvP stadiums
@@ -38,7 +38,7 @@ jobs:
               <modelVersion>4.0.0</modelVersion>
               <groupId>com.strudsen</groupId>
               <artifactId>StrudsDuels</artifactId>
-              <version>1.3.4</version>
+              <version>1.3.5</version>
               <packaging>jar</packaging>
               <properties>
                   <maven.compiler.source>21</maven.compiler.source>
@@ -88,6 +88,8 @@ jobs:
           import org.bukkit.World;
           import org.bukkit.WorldCreator;
           import org.bukkit.block.Block;
+          import org.bukkit.block.BlockFace;
+          import org.bukkit.block.BlockState;
           import org.bukkit.command.Command;
           import org.bukkit.command.CommandExecutor;
           import org.bukkit.command.CommandSender;
@@ -99,7 +101,11 @@ jobs:
           import org.bukkit.event.EventPriority;
           import org.bukkit.event.Listener;
           import org.bukkit.event.block.BlockBreakEvent;
+          import org.bukkit.event.block.BlockDropItemEvent;
           import org.bukkit.event.block.BlockExplodeEvent;
+          import org.bukkit.event.block.BlockMultiPlaceEvent;
+          import org.bukkit.event.block.BlockPistonExtendEvent;
+          import org.bukkit.event.block.BlockPistonRetractEvent;
           import org.bukkit.event.block.BlockPlaceEvent;
           import org.bukkit.event.entity.EntityDamageByEntityEvent;
           import org.bukkit.event.entity.EntityDamageEvent;
@@ -214,6 +220,8 @@ jobs:
                   final UUID p2;
                   final List<int[]> arenaBlocks = new ArrayList<>(130_000);
                   final List<int[]> playerPlacedBlocks = new ArrayList<>(512);
+                  final Set<Long> playerPlacedCoords = new HashSet<>(512);
+                  final Set<Long> allowNextDropCoords = new HashSet<>(16);
                   DuelState state = DuelState.PREPARING;
                   int timerSeconds = COUNTDOWN_SECONDS;
                   UUID winner = null;
@@ -283,7 +291,7 @@ jobs:
 
                   Bukkit.getScheduler().runTaskTimer(this, this::tickMatches, 20L, 20L);
                   Bukkit.getScheduler().runTaskTimer(this, this::enforceArenaBoundaries, 2L, 2L);
-                  getLogger().info("StrudsDuels v1.3.4 enabled! Bedrock-friendly GUIs, /duel <player>, free-move countdown & 5 massive detailed stadiums active.");
+                  getLogger().info("StrudsDuels v1.3.5 enabled! Bedrock-friendly GUIs, /duel <player>, free-move countdown & 5 massive detailed stadiums active.");
               }
 
               @Override
@@ -1926,6 +1934,8 @@ jobs:
                       duelWorld.getBlockAt(pos[0], pos[1], pos[2]).setType(Material.AIR, false);
                   }
                   match.playerPlacedBlocks.clear();
+                  match.playerPlacedCoords.clear();
+                  match.allowNextDropCoords.clear();
                   match.arenaBlocks.clear();
                   usedSlots.remove(match.slotIndex);
               }
@@ -1941,6 +1951,8 @@ jobs:
                   toClear.addAll(match.playerPlacedBlocks);
                   toClear.addAll(match.arenaBlocks);
                   match.playerPlacedBlocks.clear();
+                  match.playerPlacedCoords.clear();
+                  match.allowNextDropCoords.clear();
                   match.arenaBlocks.clear();
 
                   // Sort off-thread by chunk, BOTTOM-UP (y ascending) so clearing underground blocks causes 0 skylight recalcs!
@@ -2117,7 +2129,32 @@ jobs:
                   return null;
               }
 
-              @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+              private static long packBlockPos(int x, int y, int z) {
+                  return (((long) (x & 0x3FFFFFF)) << 38)
+                          | (((long) (z & 0x3FFFFFF)) << 12)
+                          | ((long) (y & 0xFFF));
+              }
+
+              private void processArenaExplosion(DuelMatch match, List<Block> blockList) {
+                  Iterator<Block> it = blockList.iterator();
+                  while (it.hasNext()) {
+                      Block b = it.next();
+                      if (!match.isEditableInterior(b.getLocation())) {
+                          it.remove();
+                          continue;
+                      }
+                      long key = packBlockPos(b.getX(), b.getY(), b.getZ());
+                      if (match.playerPlacedCoords.remove(key)) {
+                          // Player-placed block (e.g. obsidian/shulker/TNT/anchor): let explosion handle it normally
+                          continue;
+                      }
+                      // Stadium block: blow it up cleanly into AIR so craters still form, but NEVER drop stadium items!
+                      b.setType(Material.AIR, false);
+                      it.remove();
+                  }
+              }
+
+              @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
               public void onEntityExplode(EntityExplodeEvent event) {
                   if (duelWorld == null || !duelWorld.equals(event.getLocation().getWorld())) return;
                   DuelMatch match = findMatchByLocation(event.getLocation());
@@ -2125,10 +2162,10 @@ jobs:
                       event.blockList().clear();
                       return;
                   }
-                  event.blockList().removeIf(b -> !match.isEditableInterior(b.getLocation()));
+                  processArenaExplosion(match, event.blockList());
               }
 
-              @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+              @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
               public void onBlockExplode(BlockExplodeEvent event) {
                   if (duelWorld == null || !duelWorld.equals(event.getBlock().getWorld())) return;
                   DuelMatch match = findMatchByLocation(event.getBlock().getLocation());
@@ -2136,7 +2173,7 @@ jobs:
                       event.blockList().clear();
                       return;
                   }
-                  event.blockList().removeIf(b -> !match.isEditableInterior(b.getLocation()));
+                  processArenaExplosion(match, event.blockList());
               }
 
               // Players can move freely during COUNTDOWN, but all combat/damage is disabled until countdown hits 0!
@@ -2226,31 +2263,141 @@ jobs:
                   }
               }
 
-              @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+              @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
               public void onArenaBreak(BlockBreakEvent event) {
-                  Player p = event.getPlayer();
-                  DuelMatch match = fightingDuelsByPlayer.get(p.getUniqueId());
-                  if (match == null) match = lootingDuelsByWinner.get(p.getUniqueId());
-                  if (match == null) return;
-                  if (match.state == DuelState.COUNTDOWN || match.state == DuelState.PREPARING
-                          || !match.isEditableInterior(event.getBlock().getLocation())) {
-                      event.setCancelled(true);
-                  }
-              }
-
-              @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
-              public void onArenaPlace(BlockPlaceEvent event) {
-                  Player p = event.getPlayer();
-                  DuelMatch match = fightingDuelsByPlayer.get(p.getUniqueId());
-                  if (match == null) match = lootingDuelsByWinner.get(p.getUniqueId());
-                  if (match == null) return;
                   Block b = event.getBlock();
+                  if (duelWorld == null || !duelWorld.equals(b.getWorld())) return;
+
+                  Player p = event.getPlayer();
+                  DuelMatch match = fightingDuelsByPlayer.get(p.getUniqueId());
+                  if (match == null) match = lootingDuelsByWinner.get(p.getUniqueId());
+                  if (match == null) match = findMatchByLocation(b.getLocation());
+
+                  if (match == null) {
+                      event.setDropItems(false);
+                      event.setExpToDrop(0);
+                      if (!p.isOp()) {
+                          event.setCancelled(true);
+                      }
+                      return;
+                  }
+
                   if (match.state == DuelState.COUNTDOWN || match.state == DuelState.PREPARING
                           || !match.isEditableInterior(b.getLocation())) {
                       event.setCancelled(true);
                       return;
                   }
-                  match.playerPlacedBlocks.add(new int[]{b.getX(), b.getY(), b.getZ()});
+
+                  long key = packBlockPos(b.getX(), b.getY(), b.getZ());
+                  if (match.playerPlacedCoords.remove(key)) {
+                      // Block was placed by a player during this duel -> allow its item drop normally!
+                      match.allowNextDropCoords.add(key);
+                      DuelMatch finalMatch = match;
+                      Bukkit.getScheduler().runTask(this, () -> finalMatch.allowNextDropCoords.remove(key));
+                  } else {
+                      // Stadium block -> allow breaking for PvP, but NEVER drop blocks or XP!
+                      event.setDropItems(false);
+                      event.setExpToDrop(0);
+                  }
+              }
+
+              @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
+              public void onArenaBlockDrop(BlockDropItemEvent event) {
+                  Block b = event.getBlock();
+                  if (duelWorld == null || !duelWorld.equals(b.getWorld())) return;
+
+                  DuelMatch match = findMatchByLocation(b.getLocation());
+                  long key = packBlockPos(b.getX(), b.getY(), b.getZ());
+                  if (match != null && match.allowNextDropCoords.remove(key)) {
+                      return; // Player-placed block drop allowed!
+                  }
+                  // Double safety lock: block any stadium drop (even Silk Touch / Fortune / custom enchants)
+                  event.getItems().clear();
+                  event.setCancelled(true);
+              }
+
+              @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+              public void onArenaPlace(BlockPlaceEvent event) {
+                  Block b = event.getBlock();
+                  if (duelWorld == null || !duelWorld.equals(b.getWorld())) return;
+
+                  Player p = event.getPlayer();
+                  DuelMatch match = fightingDuelsByPlayer.get(p.getUniqueId());
+                  if (match == null) match = lootingDuelsByWinner.get(p.getUniqueId());
+                  if (match == null) match = findMatchByLocation(b.getLocation());
+                  if (match == null) return;
+
+                  if (match.state == DuelState.COUNTDOWN || match.state == DuelState.PREPARING
+                          || !match.isEditableInterior(b.getLocation())) {
+                      event.setCancelled(true);
+                      return;
+                  }
+
+                  if (event instanceof BlockMultiPlaceEvent multi) {
+                      for (BlockState bs : multi.getReplacedBlockStates()) {
+                          if (!match.isEditableInterior(bs.getLocation())) {
+                              event.setCancelled(true);
+                              return;
+                          }
+                      }
+                      for (BlockState bs : multi.getReplacedBlockStates()) {
+                          int bx = bs.getX(), by = bs.getY(), bz = bs.getZ();
+                          match.playerPlacedBlocks.add(new int[]{bx, by, bz});
+                          match.playerPlacedCoords.add(packBlockPos(bx, by, bz));
+                      }
+                  } else {
+                      match.playerPlacedBlocks.add(new int[]{b.getX(), b.getY(), b.getZ()});
+                      match.playerPlacedCoords.add(packBlockPos(b.getX(), b.getY(), b.getZ()));
+                  }
+              }
+
+              private boolean handleArenaPiston(Block piston, List<Block> moved, BlockFace dir) {
+                  if (duelWorld == null || !duelWorld.equals(piston.getWorld())) return false;
+                  DuelMatch match = findMatchByLocation(piston.getLocation());
+                  if (match == null || match.state == DuelState.PREPARING || match.state == DuelState.COUNTDOWN) {
+                      return true;
+                  }
+                  for (Block b : moved) {
+                      if (!match.isEditableInterior(b.getLocation())
+                              || !match.isEditableInterior(b.getRelative(dir).getLocation())) {
+                          return true;
+                      }
+                  }
+                  Set<Long> movingPlayerPlaced = new HashSet<>();
+                  for (Block b : moved) {
+                      long srcKey = packBlockPos(b.getX(), b.getY(), b.getZ());
+                      if (match.playerPlacedCoords.contains(srcKey)) {
+                          movingPlayerPlaced.add(srcKey);
+                      }
+                  }
+                  for (Block b : moved) {
+                      match.playerPlacedCoords.remove(packBlockPos(b.getX(), b.getY(), b.getZ()));
+                      Block dest = b.getRelative(dir);
+                      match.playerPlacedCoords.remove(packBlockPos(dest.getX(), dest.getY(), dest.getZ()));
+                  }
+                  for (Block b : moved) {
+                      long srcKey = packBlockPos(b.getX(), b.getY(), b.getZ());
+                      Block dest = b.getRelative(dir);
+                      match.playerPlacedBlocks.add(new int[]{dest.getX(), dest.getY(), dest.getZ()});
+                      if (movingPlayerPlaced.contains(srcKey)) {
+                          match.playerPlacedCoords.add(packBlockPos(dest.getX(), dest.getY(), dest.getZ()));
+                      }
+                  }
+                  return false;
+              }
+
+              @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+              public void onArenaPistonExtend(BlockPistonExtendEvent event) {
+                  if (handleArenaPiston(event.getBlock(), event.getBlocks(), event.getDirection())) {
+                      event.setCancelled(true);
+                  }
+              }
+
+              @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+              public void onArenaPistonRetract(BlockPistonRetractEvent event) {
+                  if (handleArenaPiston(event.getBlock(), event.getBlocks(), event.getDirection())) {
+                      event.setCancelled(true);
+                  }
               }
 
               @EventHandler(priority = EventPriority.HIGHEST)
@@ -2322,6 +2469,6 @@ jobs:
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
         with:
-          name: StrudsDuels-1.3.4
-          path: target/StrudsDuels-1.3.4.jar
+          name: StrudsDuels-1.3.5
+          path: target/StrudsDuels-1.3.5.jar
           if-no-files-found: error
